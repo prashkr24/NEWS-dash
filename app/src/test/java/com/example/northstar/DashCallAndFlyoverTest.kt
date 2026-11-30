@@ -243,4 +243,75 @@ class DashCallAndFlyoverTest {
             )
         )
     }
+
+    @Test
+    fun fastAuthRecovery_reburstsFullBeforePubkeyAndRetransmitsOrResetsKeyAfterPubkey() {
+        val t0 = 10_000L
+        // Before pubkey arrives: NONE before 1.0s, REBURST_FULL at/after 1.0s
+        assertEquals(
+            com.example.northstar.dash.DashSession.AuthWaitAction.NONE,
+            com.example.northstar.dash.DashSession.nextAuthAction(
+                nowMs = t0 + 700L,
+                hasPubKey = false,
+                keySentAtMs = 0L,
+                keyResent = false,
+                lastReburstMs = t0,
+            ),
+        )
+        assertEquals(
+            com.example.northstar.dash.DashSession.AuthWaitAction.REBURST_FULL,
+            com.example.northstar.dash.DashSession.nextAuthAction(
+                nowMs = t0 + com.example.northstar.dash.DashSession.REBURST_INTERVAL_MS,
+                hasPubKey = false,
+                keySentAtMs = 0L,
+                keyResent = false,
+                lastReburstMs = t0,
+            ),
+        )
+
+        // After pubkey arrives and q3c.d is sent: wait until 900ms, resend once, reset at 2200ms
+        val keyAt = t0 + 300L
+        assertEquals(
+            com.example.northstar.dash.DashSession.AuthWaitAction.NONE,
+            com.example.northstar.dash.DashSession.nextAuthAction(
+                nowMs = keyAt + 500L,
+                hasPubKey = true,
+                keySentAtMs = keyAt,
+                keyResent = false,
+                lastReburstMs = t0,
+            ),
+        )
+        assertEquals(
+            com.example.northstar.dash.DashSession.AuthWaitAction.RESEND_KEY,
+            com.example.northstar.dash.DashSession.nextAuthAction(
+                nowMs = keyAt + com.example.northstar.dash.DashSession.KEY_RESEND_DELAY_MS,
+                hasPubKey = true,
+                keySentAtMs = keyAt,
+                keyResent = false,
+                lastReburstMs = t0,
+            ),
+        )
+        // Once resent, stay quiet until KEY_RESET_DELAY_MS
+        assertEquals(
+            com.example.northstar.dash.DashSession.AuthWaitAction.NONE,
+            com.example.northstar.dash.DashSession.nextAuthAction(
+                nowMs = keyAt + 1_200L,
+                hasPubKey = true,
+                keySentAtMs = keyAt,
+                keyResent = true,
+                lastReburstMs = t0,
+            ),
+        )
+        // If 07 01 01 still hasn't arrived by KEY_RESET_DELAY_MS, reset RSA and re-burst
+        assertEquals(
+            com.example.northstar.dash.DashSession.AuthWaitAction.RESET_AND_REBURST,
+            com.example.northstar.dash.DashSession.nextAuthAction(
+                nowMs = keyAt + com.example.northstar.dash.DashSession.KEY_RESET_DELAY_MS,
+                hasPubKey = true,
+                keySentAtMs = keyAt,
+                keyResent = true,
+                lastReburstMs = t0,
+            ),
+        )
+    }
 }

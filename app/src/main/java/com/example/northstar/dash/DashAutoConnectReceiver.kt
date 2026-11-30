@@ -4,13 +4,19 @@ import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.util.Log
+import androidx.core.content.IntentCompat
 import com.example.northstar.data.DashPrefs
 import com.example.northstar.viewmodel.DashViewModel
 
 /**
  * Manifest receiver that wakes WayDash in the background (with phone screen OFF in pocket):
+ *  - [ACTION_WIFI_NET_AVAILABLE]: OS-managed `ConnectivityManager.registerNetworkCallback(..., PendingIntent)`
+ *    delivery that survives process death and wakes WayDash in <100ms the instant Android joins
+ *    `RE_*` — whether via Saved Wi-Fi (`ACTION_WIFI_ADD_NETWORKS`) or [android.net.wifi.WifiNetworkSuggestion]!
  *  - [WifiManager.ACTION_WIFI_NETWORK_SUGGESTION_POST_CONNECTION]: Fired by Android OS the
  *    moment the phone auto-joins the bike's `RE_*` Wi-Fi via [FastReconnectManager].
  *  - [BluetoothDevice.ACTION_ACL_CONNECTED]: When the rider's helmet or bike Bluetooth links,
@@ -18,12 +24,13 @@ import com.example.northstar.viewmodel.DashViewModel
  *  - [ACTION_BLE_BIKE_WAKE]: Hardware-offloaded zero-battery BLE `PendingIntent` wakeup when
  *    the bike's Bluetooth/Tripper radio or paired JioTag 2 comes in range.
  *  - [Intent.ACTION_BOOT_COMPLETED] / [Intent.ACTION_MY_PACKAGE_REPLACED]: Re-arms passive
- *    Wi-Fi suggestions, BLE hardware filters, and scan watchers after phone reboot or app update.
+ *    Wi-Fi suggestions, PendingIntent network watcher, BLE hardware filters, and scan watchers.
  */
 class DashAutoConnectReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "DashAutoReceiver"
         const val ACTION_BLE_BIKE_WAKE = "com.example.northstar.ACTION_BLE_BIKE_WAKE"
+        const val ACTION_WIFI_NET_AVAILABLE = "com.example.northstar.ACTION_WIFI_NET_AVAILABLE"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -39,6 +46,15 @@ class DashAutoConnectReceiver : BroadcastReceiver() {
         Thread {
             try {
                 when (action) {
+                    ACTION_WIFI_NET_AVAILABLE -> {
+                        val net = IntentCompat.getParcelableExtra(
+                            intent,
+                            ConnectivityManager.EXTRA_NETWORK,
+                            Network::class.java,
+                        )
+                        Log.i(TAG, "OS Wi-Fi PendingIntent fired (net=$net) → checking bike Wi-Fi immediately")
+                        FastReconnectManager.onWifiNetworkPendingIntent(appCtx, net)
+                    }
                     WifiManager.ACTION_WIFI_NETWORK_SUGGESTION_POST_CONNECTION -> {
                         Log.i(TAG, "OS auto-joined suggested bike Wi-Fi → starting Dash session in background")
                         FastReconnectManager.ensureWatchersRegistered(appCtx)
@@ -54,7 +70,7 @@ class DashAutoConnectReceiver : BroadcastReceiver() {
                     }
                     Intent.ACTION_BOOT_COMPLETED,
                     Intent.ACTION_MY_PACKAGE_REPLACED -> {
-                        Log.i(TAG, "Boot/update ($action) → syncing Wireless Auto-Connect suggestions & BLE wake")
+                        Log.i(TAG, "Boot/update ($action) → syncing Wireless Auto-Connect suggestions & watchers")
                         FastReconnectManager.sync(appCtx, forceReset = false)
                         FastReconnectManager.schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
                     }

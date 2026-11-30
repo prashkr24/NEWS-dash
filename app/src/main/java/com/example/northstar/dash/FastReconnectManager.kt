@@ -73,6 +73,7 @@ object FastReconnectManager {
     private const val BG_SCAN_MIN_INTERVAL_MS = 5_500L
     private const val BLE_WAKE_COOLDOWN_MS = 40_000L
     private const val BLE_PENDING_INTENT_REQ_CODE = 4709
+    private const val WIFI_PENDING_INTENT_REQ_CODE = 4710
 
     private val BIKE_BT_NAME_TOKENS = listOf(
         "re_", "royal", "enfield", "tripper", "guerrilla", "himalayan",
@@ -81,6 +82,7 @@ object FastReconnectManager {
 
     @Volatile private var scanCallbackRegistered = false
     @Volatile private var networkCallbackRegistered = false
+    @Volatile private var wifiPendingIntentRegistered = false
     @Volatile private var wifiStateReceiverRegistered = false
     @Volatile private var pocketTriggerReceiverRegistered = false
     @Volatile private var lastManualDisconnectMs = 0L
@@ -264,13 +266,27 @@ object FastReconnectManager {
         }.getOrDefault(false)
     }
 
-    /** Ensure passive OS listeners and BLE ignition wake filters are registered. */
+    /** Ensure passive OS listeners, PendingIntent Wi-Fi wake, and BLE ignition wake filters are registered. */
     fun ensureWatchersRegistered(context: Context) {
         val appCtx = context.applicationContext
         registerPassiveNetworkWatcher(appCtx)
+        syncWifiPendingIntentWake(appCtx)
         registerPassiveScanWatcher(appCtx)
         registerRuntimePocketTriggers(appCtx)
         syncBleIgnitionWake(appCtx)
+    }
+
+    /**
+     * Entry point for the OS-managed `ConnectivityManager.registerNetworkCallback(..., PendingIntent)`
+     * broadcast. Fires in <100ms when Android joins `RE_*` (Saved Wi-Fi or WifiNetworkSuggestion)
+     * even if WayDash's process was previously killed/cached!
+     */
+    fun onWifiNetworkPendingIntent(context: Context, network: Network?) {
+        val appCtx = context.applicationContext
+        if (!DashPrefs.wirelessAutoConnect(appCtx)) return
+        acquirePocketWakeLock(appCtx)
+        ensureWatchersRegistered(appCtx)
+        scheduleNetworkCheck(appCtx, network)
     }
 
     /**
@@ -405,6 +421,7 @@ object FastReconnectManager {
             lastSyncedSignature = null
             clearSuggestions(appCtx)
             disarmBleIgnitionWake(appCtx)
+            disarmWifiPendingIntentWake(appCtx)
             return "Off · manual or in-app connect only"
         }
 
@@ -689,6 +706,59 @@ object FastReconnectManager {
         }
     }
 
+    private fun buildWifiWakePendingIntent(appCtx: Context): PendingIntent {
+        val intent = Intent(appCtx, DashAutoConnectReceiver::class.java).apply {
+            action = DashAutoConnectReceiver.ACTION_WIFI_NET_AVAILABLE
+        }
+        // FLAG_MUTABLE is required on Android 12+ so ConnectivityService can attach EXTRA_NETWORK.
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(appCtx, WIFI_PENDING_INTENT_REQ_CODE, intent, flags)
+    }
+
+    /**
+     * Registers an OS-managed `ConnectivityManager.registerNetworkCallback(NetworkRequest, PendingIntent)`
+     * that lives inside `system_server` and survives app process death / swipe-away.
+     *
+     * Why this eliminates the long delay after Wi-Fi connects:
+     * When the rider saves `RE_*` to System Wi-Fi (`ACTION_WIFI_ADD_NETWORKS`), Android joins `RE_*`
+     * instantly as a Saved Wi-Fi network — and does NOT send `WIFI_NETWORK_SUGGESTION_POST_CONNECTION`.
+     * This PendingIntent wakes [DashAutoConnectReceiver] in <100ms with `EXTRA_NETWORK` the moment
+     * any Wi-Fi network comes up (Saved Wi-Fi or WifiNetworkSuggestion), at 0% idle battery.
+     */
+    @SuppressLint("MissingPermission")
+    fun syncWifiPendingIntentWake(context: Context) {
+        val appCtx = context.applicationContext
+        if (!DashPrefs.wirelessAutoConnect(appCtx)) {
+            disarmWifiPendingIntentWake(appCtx)
+            return
+        }
+        if (wifiPendingIntentRegistered) return
+        try {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val pi = buildWifiWakePendingIntent(appCtx)
+            cm(appCtx).registerNetworkCallback(req, pi)
+            wifiPendingIntentRegistered = true
+            Log.i(TAG, "Registered OS PendingIntent Wi-Fi wake callback (survives process death)")
+        } catch (e: Exception) {
+            Log.w(TAG, "syncWifiPendingIntentWake failed: ${e.message}")
+        }
+    }
+
+    private fun disarmWifiPendingIntentWake(appCtx: Context) {
+        if (!wifiPendingIntentRegistered) return
+        wifiPendingIntentRegistered = false
+        runCatching {
+            cm(appCtx).unregisterNetworkCallback(buildWifiWakePendingIntent(appCtx))
+        }
+    }
+
     /**
      * Registers a zero-battery passive [ConnectivityManager.NetworkCallback] for Wi-Fi networks
      * (including non-internet hotspots like the Tripper Dash) plus a runtime
@@ -761,8 +831,9 @@ object FastReconnectManager {
         scanExecutor.execute {
             checkActiveWifiAndAutoConnect(appCtx, candidateNetwork = network)
         }
-        // Re-check at 1.2s and 2.8s once Tripper DHCP and captive-portal validation settle
-        for (delayMs in longArrayOf(1200L, 2800L)) {
+        // Fast follow-ups once DHCP assigns 192.168.1.x and non-internet status settles
+        // (unredacted SSIDs connect immediately at 0ms above; redacted fallback checks at 500ms+).
+        for (delayMs in longArrayOf(500L, 1200L, 2200L)) {
             scanExecutor.schedule({
                 checkActiveWifiAndAutoConnect(appCtx, candidateNetwork = network, afterValidationDelay = true)
             }, delayMs, TimeUnit.MILLISECONDS)
@@ -781,8 +852,16 @@ object FastReconnectManager {
         afterValidationDelay: Boolean = false,
     ) {
         val appCtx = context.applicationContext
+        val w = wifi(appCtx)
+        if (!w.isWifiEnabled) return
+
+        val vm = DashViewModel.getInstance(appCtx)
+        val stage = vm.ui.value.stage
+        if (stage == ConnStage.STREAMING) return
+
         val now = System.currentTimeMillis()
-        if (!shouldAllowAutoConnect(
+        val inProgress = stage == ConnStage.WIFI || stage == ConnStage.AUTH
+        if (!inProgress && !shouldAllowAutoConnect(
                 wirelessAutoEnabled = DashPrefs.wirelessAutoConnect(appCtx),
                 nowMs = now,
                 lastManualDisconnectMs = lastManualDisconnectMs,
@@ -790,22 +869,9 @@ object FastReconnectManager {
                 lastAutoTriggerMs = lastAutoTriggerMs,
                 fromForeground = fromForeground,
                 forScanResult = false,
-                minTriggerGapMs = 3_000L,
+                minTriggerGapMs = 1_500L,
             )
         ) return
-
-        val w = wifi(appCtx)
-        if (!w.isWifiEnabled) return
-
-        val vm = DashViewModel.getInstance(appCtx)
-        val stage = vm.ui.value.stage
-        if (stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return
-        // If already in ConnStage.WIFI (waiting passively for DHCP/association), nudge the manager
-        // to adopt any newly ready network immediately instead of waiting for its next poll tick!
-        if (stage == ConnStage.WIFI) {
-            vm.nudgeBackgroundWifiCheck()
-            return
-        }
 
         val cfg = DashConfig.get(appCtx)
         val connMgr = cm(appCtx)
@@ -833,6 +899,10 @@ object FastReconnectManager {
                 val isMatch = (cfg.ssid.isNotBlank() && readableSsid == cfg.ssid) ||
                     readableSsid.startsWith(cfg.ssidPrefix)
                 if (isMatch) {
+                    if (stage == ConnStage.WIFI || stage == ConnStage.AUTH) {
+                        vm.onLiveBikeWifiDetected(net)
+                        return
+                    }
                     lastAutoTriggerMs = now
                     acquirePocketWakeLock(appCtx)
                     if (cfg.ssid.isBlank()) {
@@ -840,14 +910,14 @@ object FastReconnectManager {
                         sync(appCtx, forceReset = false)
                     }
                     Log.i(TAG, "Phone is connected to bike Wi-Fi '$readableSsid' (net=$net) → auto-starting Dash session")
-                    vm.autoConnectFromBackground()
+                    vm.autoConnectFromBackground(candidateNetwork = net)
                     return
                 }
                 continue
             }
 
             // Redacted SSID fallback ("<unknown ssid>" in background without ACCESS_BACKGROUND_LOCATION):
-            // Wait for `afterValidationDelay` (1.2s+) or `fromForeground` so a home 192.168.1.x router
+            // Wait for `afterValidationDelay` (350ms+) or `fromForeground` so a home 192.168.1.x router
             // validates internet and is skipped.
             if (cfg.ssid.isNotBlank() &&
                 (afterValidationDelay || fromForeground) &&
@@ -870,13 +940,21 @@ object FastReconnectManager {
                 }.getOrDefault(false)
 
                 if (subnetMatch) {
+                    if (stage == ConnStage.WIFI || stage == ConnStage.AUTH) {
+                        vm.onLiveBikeWifiDetected(net)
+                        return
+                    }
                     lastAutoTriggerMs = now
                     acquirePocketWakeLock(appCtx)
                     Log.i(TAG, "Phone joined non-internet Dash subnet (192.168.1.x) for '${cfg.ssid}' → auto-starting Dash session")
-                    vm.autoConnectFromBackground()
+                    vm.autoConnectFromBackground(candidateNetwork = net)
                     return
                 }
             }
+        }
+        // If we are waiting in ConnStage.WIFI and didn't see a match above yet, nudge once anyway.
+        if (stage == ConnStage.WIFI) {
+            vm.nudgeBackgroundWifiCheck(candidateNetwork)
         }
     }
 

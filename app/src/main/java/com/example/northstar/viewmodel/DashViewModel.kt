@@ -259,7 +259,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // Stay on the fast profile this long after the last visible change, so brief pauses (e.g.
         // between joystick nudges, or a GPS fix gap) don't flap the cadence back and forth.
         private const val MOTION_HOLD_MS  = 1_500L
-        private const val MAX_AUTH_ATTEMPTS = 4   // the fw 11.63 handshake often needs a couple of tries
+        private const val MAX_AUTH_ATTEMPTS = 6   // fast 6.5s auth attempts (~39s total budget)
         // MAP-mode joystick codes (the dash forwards these directly while projecting, no media-control
         // mode needed) — confirmed in the ride log: 0x13/0x14 with callRinging=false during the map.
         // These give DIRECT zoom like the dash. In/out guess; swap if the ride feels wrong.
@@ -342,10 +342,14 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         if (userWantsConnection &&
                             session.state.value in listOf(DashState.IDLE, DashState.ERROR)
                         ) {
-                            delay(if (isBackgroundAttempt) 600L else 1_000L)
-                            // Re-check: the user may have hit Disconnect during the delay.
+                            // Launch K1G auth as soon as Tripper DHCP has assigned an IPv4 address
+                            // (~100ms when Wi-Fi is already joined, instead of a fixed 600-1000ms stall).
+                            waitForWifiIpv4(maxWaitMs = 2_500L)
+                            delay(100L)
+                            // Re-check: the user may have hit Disconnect during the wait.
                             if (userWantsConnection &&
-                                wifiManager.state.value.status == WifiConnStatus.CONNECTED
+                                wifiManager.state.value.status == WifiConnStatus.CONNECTED &&
+                                session.state.value in listOf(DashState.IDLE, DashState.ERROR)
                             ) {
                                 val finalSsid = _ui.value.ssid.ifBlank { dashConfig.ssid }
                                 session.connect(finalSsid, wifiManager.network)
@@ -420,8 +424,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         ) {
                             authAttempts++
                             _ui.update { it.copy(retryAttempt = authAttempts, errorMessage = null) }
-                            delay(1_500)
+                            delay(350)
                             if (userWantsConnection && wifiManager.state.value.status == WifiConnStatus.CONNECTED) {
+                                // Refresh the live Network handle in case Android rotated it after DHCP.
+                                wifiManager.recheckActiveNetworks()
                                 val finalSsid = _ui.value.ssid.ifBlank { dashConfig.ssid }
                                 session.connect(finalSsid, wifiManager.network)
                             }
@@ -477,13 +483,65 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     // ── Connection ─────────────────────────────────────────────────────────
 
     /**
+     * Polls briefly until Tripper DHCP has assigned an IPv4 address on [DashWifiManager.network].
+     * Returns immediately (0ms) when Wi-Fi is already associated and ready.
+     */
+    private suspend fun waitForWifiIpv4(maxWaitMs: Long = 2_500L) {
+        if (wifiManager.hasIpv4Address()) return
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (userWantsConnection && System.currentTimeMillis() < deadline) {
+            if (wifiManager.hasIpv4Address()) return
+            delay(75L)
+        }
+    }
+
+    /**
      * Nudges [DashWifiManager] when an external signal (`POST_CONNECTION` broadcast or
      * [com.example.northstar.dash.FastReconnectManager] callback) sees the bike's `RE_*` Wi-Fi
      * while we are already waiting in [ConnStage.WIFI].
      */
-    fun nudgeBackgroundWifiCheck() {
+    fun nudgeBackgroundWifiCheck(candidateNetwork: android.net.Network? = null) {
         if (userWantsConnection && _ui.value.stage == ConnStage.WIFI) {
-            wifiManager.recheckActiveNetworks()
+            wifiManager.recheckActiveNetworks(candidateNetwork)
+        }
+    }
+
+    /**
+     * Called by [com.example.northstar.dash.FastReconnectManager] when Android delivers a live
+     * `RE_*` Wi-Fi [android.net.Network] while WayDash is already in [ConnStage.WIFI] or
+     * [ConnStage.AUTH]. Immediately adopts the live [android.net.Network] and, if an auth attempt
+     * was stuck on a stale/pre-DHCP handle, restarts auth cleanly on the fresh handle.
+     */
+    fun onLiveBikeWifiDetected(network: android.net.Network) {
+        viewModelScope.launch {
+            if (!userWantsConnection) {
+                autoConnectFromBackground(candidateNetwork = network)
+                return@launch
+            }
+            val updated = wifiManager.recheckActiveNetworks(network)
+            val sState = session.state.value
+            if (updated && sState in listOf(DashState.CONNECTING, DashState.AUTHENTICATING, DashState.ERROR)) {
+                waitForWifiIpv4(maxWaitMs = 1_500L)
+                if (userWantsConnection &&
+                    wifiManager.state.value.status == WifiConnStatus.CONNECTED &&
+                    session.state.value in listOf(DashState.CONNECTING, DashState.AUTHENTICATING, DashState.ERROR)
+                ) {
+                    val finalSsid = _ui.value.ssid.ifBlank { dashConfig.ssid }
+                    session.reconnectWithNetwork(finalSsid, wifiManager.network)
+                }
+            } else if (userWantsConnection &&
+                wifiManager.state.value.status == WifiConnStatus.CONNECTED &&
+                sState == DashState.IDLE
+            ) {
+                waitForWifiIpv4(maxWaitMs = 1_500L)
+                if (userWantsConnection &&
+                    wifiManager.state.value.status == WifiConnStatus.CONNECTED &&
+                    session.state.value == DashState.IDLE
+                ) {
+                    val finalSsid = _ui.value.ssid.ifBlank { dashConfig.ssid }
+                    session.connect(finalSsid, wifiManager.network)
+                }
+            }
         }
     }
 
@@ -492,15 +550,19 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
      * or [com.example.northstar.dash.DashAutoConnectReceiver] when the bike's RE_* Wi-Fi hotspot
      * appears in range or connects automatically (Wireless Android Auto style).
      */
-    fun autoConnectFromBackground() {
+    fun autoConnectFromBackground(candidateNetwork: android.net.Network? = null) {
         val app = getApplication<Application>()
         if (!com.example.northstar.data.DashPrefs.wirelessAutoConnect(app)) return
         val stage = _ui.value.stage
-        if (stage == ConnStage.WIFI) {
-            wifiManager.recheckActiveNetworks()
+        if (stage == ConnStage.WIFI || stage == ConnStage.AUTH) {
+            if (candidateNetwork != null) {
+                onLiveBikeWifiDetected(candidateNetwork)
+            } else if (stage == ConnStage.WIFI) {
+                wifiManager.recheckActiveNetworks()
+            }
             return
         }
-        if (userWantsConnection || stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return
+        if (userWantsConnection || stage == ConnStage.STREAMING) return
         if (!wifiManager.isWifiEnabled()) return
         val hasFineLoc = androidx.core.content.ContextCompat.checkSelfPermission(
             app, android.Manifest.permission.ACCESS_FINE_LOCATION
@@ -513,10 +575,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 app, android.Manifest.permission.NEARBY_WIFI_DEVICES
             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (!hasFineLoc && !hasCoarseLoc && !hasNearbyWifi && dashConfig.ssid.isBlank()) return
-        android.util.Log.i("DashViewModel", "autoConnectFromBackground → starting headless dash connection")
+        android.util.Log.i("DashViewModel", "autoConnectFromBackground → starting headless dash connection (net=$candidateNetwork)")
         viewModelScope.launch {
             if (!userWantsConnection) {
-                connect(fromBackground = true)
+                connect(fromBackground = true, preferredNetwork = candidateNetwork)
+            } else if (candidateNetwork != null) {
+                onLiveBikeWifiDetected(candidateNetwork)
             } else if (_ui.value.stage == ConnStage.WIFI) {
                 wifiManager.recheckActiveNetworks()
             }
@@ -532,7 +596,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             .recordParking(loc.latitude, loc.longitude, note)
     }
 
-    fun connect(fromBackground: Boolean = false) {
+    fun connect(fromBackground: Boolean = false, preferredNetwork: android.net.Network? = null) {
         userWantsConnection = true
         isBackgroundAttempt = fromBackground
         authAttempts = 0
@@ -582,11 +646,20 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         when {
-            wifiManager.state.value.status == WifiConnStatus.CONNECTED ->
+            wifiManager.state.value.status == WifiConnStatus.CONNECTED -> {
+                if (preferredNetwork != null) {
+                    wifiManager.recheckActiveNetworks(preferredNetwork)
+                }
                 session.connect(_ui.value.ssid.ifBlank { dashConfig.ssid }, wifiManager.network)
+            }
             // Known SSID (stored or just found by scan) → exact connect + correct auth.
             dashConfig.ssid.isNotBlank() ->
-                wifiManager.connect(dashConfig.ssid, dashConfig.password, fromBackground = fromBackground)
+                wifiManager.connect(
+                    dashConfig.ssid,
+                    dashConfig.password,
+                    fromBackground = fromBackground,
+                    preferredNetwork = preferredNetwork,
+                )
             // Couldn't find it in scan results — fall back to prefix discovery so we at
             // least associate (auth may still need the SSID; a rescan usually fixes it).
             else ->
@@ -595,6 +668,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     dashConfig.password,
                     prefixMatch = true,
                     fromBackground = fromBackground,
+                    preferredNetwork = preferredNetwork,
                 )
         }
     }

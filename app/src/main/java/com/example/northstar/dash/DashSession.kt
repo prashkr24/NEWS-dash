@@ -21,10 +21,18 @@ enum class DashState { IDLE, CONNECTING, AUTHENTICATING, READY, STREAMING, ERROR
  * and 09 00 button events.
  */
 class DashSession(private val scope: CoroutineScope) {
+    internal enum class AuthWaitAction { NONE, REBURST_FULL, RESEND_KEY, RESET_AND_REBURST }
+
     companion object {
         private const val TAG           = "DashSession"
-        private const val AUTH_TIMEOUT  = 15_000L
-        private const val BURST_PAUSE   = 20L
+        // Faster per-attempt auth budget (was 15s): with full-burst re-sends every 1.0s and
+        // q3c.d retransmit at 0.9s + reset at 2.2s, a live dash authenticates in <1-3s; if the
+        // underlying Network binding went stale, failing at 6.5s lets DashViewModel rebind quickly.
+        internal const val AUTH_TIMEOUT          = 6_500L
+        internal const val REBURST_INTERVAL_MS   = 1_000L
+        internal const val KEY_RESEND_DELAY_MS   = 900L
+        internal const val KEY_RESET_DELAY_MS    = 2_200L
+        private const val BURST_PAUSE            = 15L
         // Projection control keep-alive (a TLV, NOT the video). Now that the video cadence is
         // motion-adaptive (250 ms active / 500 ms idle, RE-style), this is a STEADY keep-alive pinned
         // to the fast video interval — i.e. always sent at least as often as a video frame, never
@@ -38,6 +46,25 @@ class DashSession(private val scope: CoroutineScope) {
         // socket error, so without this watchdog the app streams into the void showing "connected".
         private const val RX_WATCHDOG_MS = 6_000L
         private const val HOSTNAME       = "WayDash"
+
+        /** Pure decision helper for the auth-wait loop (unit-testable). */
+        internal fun nextAuthAction(
+            nowMs: Long,
+            hasPubKey: Boolean,
+            keySentAtMs: Long,
+            keyResent: Boolean,
+            lastReburstMs: Long,
+        ): AuthWaitAction {
+            if (!hasPubKey) {
+                return if (nowMs - lastReburstMs >= REBURST_INTERVAL_MS) AuthWaitAction.REBURST_FULL
+                else AuthWaitAction.NONE
+            }
+            if (keySentAtMs <= 0L) return AuthWaitAction.NONE
+            val sinceKey = nowMs - keySentAtMs
+            if (sinceKey >= KEY_RESET_DELAY_MS) return AuthWaitAction.RESET_AND_REBURST
+            if (!keyResent && sinceKey >= KEY_RESEND_DELAY_MS) return AuthWaitAction.RESEND_KEY
+            return AuthWaitAction.NONE
+        }
     }
 
     private val _state = MutableStateFlow(DashState.IDLE)
@@ -127,8 +154,24 @@ class DashSession(private val scope: CoroutineScope) {
 
     fun connect(ssid: String, network: android.net.Network? = null) {
         if (_state.value != DashState.IDLE && _state.value != DashState.ERROR) return
+        _state.value = DashState.CONNECTING
         Log.i(TAG, "connect() — ssid='$ssid' network=$network")
         sessionJob = scope.launch(Dispatchers.IO) { runSession(ssid, network) }
+    }
+
+    /**
+     * Immediately restart an in-flight pre-streaming handshake on a fresh [android.net.Network]
+     * (for example if Android assigned a new Network handle after DHCP finished while we were
+     * still authenticating on an older handle).
+     */
+    fun reconnectWithNetwork(ssid: String, network: android.net.Network?) {
+        if (_state.value == DashState.STREAMING || _state.value == DashState.READY) return
+        Log.i(TAG, "reconnectWithNetwork() — restarting auth on live network=$network ssid='$ssid'")
+        sessionJob?.cancel(); sessionJob = null
+        rxJob?.cancel(); projHbJob?.cancel(); routeCardJob?.cancel(); heartbeatJob?.cancel(); navInfoJob?.cancel(); mediaInfoJob?.cancel()
+        socket?.close(); socket = null
+        _state.value = DashState.IDLE
+        connect(ssid, network)
     }
 
     /** Update SSID mid-handshake if capabilities resolved the real SSID after onAvailable. */
@@ -187,6 +230,13 @@ class DashSession(private val scope: CoroutineScope) {
 
     // ── Internal ──────────────────────────────────────────────────────────
 
+    private suspend fun sendInitialBurst(sock: DashSocket) {
+        for (pkt in DashCommands.initialBurst(HOSTNAME)) {
+            sock.send(pkt)
+            delay(BURST_PAUSE)
+        }
+    }
+
     private suspend fun runSession(ssid: String, network: android.net.Network? = null) {
         try {
             _state.value = DashState.CONNECTING
@@ -196,7 +246,7 @@ class DashSession(private val scope: CoroutineScope) {
                 DashSocket(network).also { socket = it }
             } catch (_: java.net.BindException) {
                 // Brief retry if OS is still releasing UDP port from prior attempt
-                delay(350)
+                delay(250)
                 try {
                     DashSocket(network).also { socket = it }
                 } catch (e2: java.net.BindException) {
@@ -218,27 +268,54 @@ class DashSession(private val scope: CoroutineScope) {
 
             _state.value = DashState.AUTHENTICATING
             Log.i(TAG, "Sending initial burst…")
-            for (pkt in DashCommands.initialBurst(HOSTNAME)) {
-                sock.send(pkt)
-                delay(BURST_PAUSE)
-            }
+            sendInitialBurst(sock)
             com.example.northstar.data.RideDiagnostics.log("auth", "initial burst sent — waiting up to ${AUTH_TIMEOUT}ms for 07 01 01")
 
             Log.i(TAG, "Waiting up to ${AUTH_TIMEOUT}ms for auth (07 01 01)…")
             val startWait = System.currentTimeMillis()
             val deadline = startWait + AUTH_TIMEOUT
             var lastReburst = startWait
+            var keyResentForTs = 0L
             while (!authConfirmed && System.currentTimeMillis() < deadline) {
-                delay(100)
+                delay(80)
                 val now = System.currentTimeMillis()
-                // If the initial UDP broadcast was dropped while Wi-Fi ARP/interface was warming up,
-                // re-send authRequest + hostnameAnnounce every 2.5s until pubkey arrives.
-                if (!authConfirmed && auth?.hasPubKey != true && now - lastReburst >= 2_500L) {
-                    lastReburst = now
-                    Log.i(TAG, "No pubkey yet — re-sending auth burst")
-                    sock.send(DashCommands.authRequest())
-                    delay(BURST_PAUSE)
-                    sock.send(DashCommands.hostnameAnnounce(HOSTNAME))
+                // If every TX packet is failing (stale/pre-DHCP Network binding), fail fast after
+                // 1.5s so DashViewModel immediately rebinds to the live Wi-Fi Network!
+                if (sock.consecutiveTxErrors >= 8 && now - startWait >= 1_500L) {
+                    fail("Wi-Fi socket unreachable (${sock.lastTxError ?: "ENETUNREACH"}) — rebinding")
+                    return
+                }
+                val a = auth
+                val sentAt = a?.keySentAtMs ?: 0L
+                val action = nextAuthAction(
+                    nowMs = now,
+                    hasPubKey = a?.hasPubKey == true,
+                    keySentAtMs = sentAt,
+                    keyResent = sentAt > 0L && keyResentForTs == sentAt,
+                    lastReburstMs = lastReburst,
+                )
+                when (action) {
+                    AuthWaitAction.REBURST_FULL -> {
+                        lastReburst = now
+                        Log.i(TAG, "No pubkey yet — re-sending full initial burst")
+                        sendInitialBurst(sock)
+                    }
+                    AuthWaitAction.RESEND_KEY -> {
+                        val keyPkt = a?.lastKeyPacket
+                        if (keyPkt != null) {
+                            keyResentForTs = sentAt
+                            Log.i(TAG, "No 07 01 01 yet — re-transmitting q3c.d session key")
+                            sock.send(keyPkt)
+                        }
+                    }
+                    AuthWaitAction.RESET_AND_REBURST -> {
+                        lastReburst = now
+                        keyResentForTs = 0L
+                        Log.i(TAG, "Auth confirmation stalled — resetting RSA state & re-sending full burst")
+                        a?.reset()
+                        sendInitialBurst(sock)
+                    }
+                    AuthWaitAction.NONE -> {}
                 }
             }
 
@@ -268,16 +345,16 @@ class DashSession(private val scope: CoroutineScope) {
      *   → z2 once → route-card confirmation.
      */
     private suspend fun enterNavMode(sock: DashSocket) {
-        sock.send(DashCommands.navContext()); delay(40)
-        sock.send(DashCommands.emptyLists()); delay(40)
+        sock.send(DashCommands.navContext()); delay(30)
+        sock.send(DashCommands.emptyLists()); delay(30)
 
         repeat(4) {
             sock.send(DashCommands.routeCard(destinationName, projectionOn = false))
-            delay(if (it < 1) 100 else 500)
+            delay(if (it < 1) 80 else 250)
         }
-        sock.send(DashCommands.projectionFrame()); delay(60)
+        sock.send(DashCommands.projectionFrame()); delay(50)
         sock.send(DashCommands.navPlaceholder()); delay(10)
-        sock.send(DashCommands.navStart()); delay(40)                 // z2, ONCE
+        sock.send(DashCommands.navStart()); delay(30)                 // z2, ONCE
         sock.send(DashCommands.routeCard(destinationName, projectionOn = true))
         Log.i(TAG, "Nav mode kick sent")
     }

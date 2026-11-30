@@ -87,6 +87,7 @@ class DashWifiManager(
     private var pendingPassword = ""
     private var pendingPrefix = false
     private var pendingFromBackground = false
+    private var preferredNetwork: Network? = null
     private var resolvedSsid: String? = null
 
     /**
@@ -100,20 +101,23 @@ class DashWifiManager(
 
     /**
      * Request a WiFi network. Shows a one-time system confirmation dialog when in foreground,
-     * or adopts the OS-joined [android.net.wifi.WifiNetworkSuggestion] network when triggered
-     * headlessly in the background (even when the app is completely closed).
+     * or adopts the OS-joined [android.net.wifi.WifiNetworkSuggestion] / Saved Wi-Fi network
+     * when triggered headlessly in the background (even when the app is completely closed).
      *
      * @param prefixMatch when true, [ssid] is treated as a PREFIX and Android offers any
      *   matching network (e.g. every `RE_*` dash) — this is what makes Northstar work on
      *   any rider's Tripper without hardcoding their SSID. When false, exact-match.
      * @param fromBackground true when invoked from [DashAutoConnectReceiver] or [FastReconnectManager]
      *   without a visible Activity.
+     * @param preferredNetwork optional live [Network] handle already verified by [FastReconnectManager]
+     *   so adoption happens in 0ms without re-polling `cm.allNetworks`.
      */
     fun connect(
         ssid: String,
         password: String = "",
         prefixMatch: Boolean = false,
         fromBackground: Boolean = false,
+        preferredNetwork: Network? = null,
     ) {
         wantConnected         = true
         everConnected         = false
@@ -121,6 +125,7 @@ class DashWifiManager(
         pendingPassword       = password
         pendingPrefix         = prefixMatch
         pendingFromBackground = fromBackground
+        this.preferredNetwork = preferredNetwork
         resolvedSsid          = null
         requestNetwork()
     }
@@ -152,6 +157,17 @@ class DashWifiManager(
         Log.w(TAG, "Scan lookup failed: ${e.message}"); null
     }
 
+    /** True when [net] already has an IPv4 address assigned by Tripper DHCP (ready for UDP sockets). */
+    fun hasIpv4Address(net: Network? = this.network): Boolean {
+        val target = net ?: return false
+        val lp = runCatching { cm.getLinkProperties(target) }.getOrNull()
+        if (lp?.linkAddresses?.any { it.address is java.net.Inet4Address } == true) return true
+        return runCatching {
+            @Suppress("DEPRECATION")
+            (wifi.dhcpInfo?.ipAddress ?: 0) != 0
+        }.getOrDefault(false)
+    }
+
     /**
      * Checks if Android OS has ALREADY joined the bike's `RE_*` Wi-Fi network (for example,
      * automatically in the background via [android.net.wifi.WifiNetworkSuggestion] or Saved Wi-Fi
@@ -175,22 +191,29 @@ class DashWifiManager(
     fun disconnect() {
         Log.i(TAG, "Disconnect requested")
         wantConnected = false
+        preferredNetwork = null
         reconnectJob?.cancel()
         release()
         _state.value = WifiState()
     }
 
     /**
-     * Nudges the Wi-Fi manager while waiting in [WifiConnStatus.REQUESTING] (for example when
-     * `ACTION_WIFI_NETWORK_SUGGESTION_POST_CONNECTION` or [FastReconnectManager]'s callback fires)
-     * so an OS-joined `RE_*` network is promoted to [WifiConnStatus.CONNECTED] in 0ms.
+     * Nudges the Wi-Fi manager while waiting in [WifiConnStatus.REQUESTING] — or updates the
+     * active [Network] handle if Android swapped to a fresh handle while authenticating.
+     *
+     * @return true if a new or newly-discovered live Dash [Network] was adopted.
      */
-    fun recheckActiveNetworks() {
-        if (!wantConnected || _state.value.status == WifiConnStatus.CONNECTED) return
-        findExistingDashNetwork()?.let { net ->
-            Log.i(TAG, "recheckActiveNetworks adopted Dash Wi-Fi network: $net")
-            promoteToConnected(net)
+    fun recheckActiveNetworks(candidate: Network? = null): Boolean {
+        if (!wantConnected) return false
+        val live = candidate?.takeIf { isLikelyDashNetwork(it, checkStrict = true) }
+            ?: findExistingDashNetwork()
+            ?: return false
+        val changed = this@DashWifiManager.network != live || _state.value.status != WifiConnStatus.CONNECTED
+        if (changed) {
+            Log.i(TAG, "recheckActiveNetworks adopted live Dash Wi-Fi network: $live (prev=${this@DashWifiManager.network})")
+            promoteToConnected(live)
         }
+        return changed
     }
 
     // ── Internal ──────────────────────────────────────────────────────────
@@ -241,9 +264,11 @@ class DashWifiManager(
             .build()
 
         // 1. Check if the phone is ALREADY connected to the bike's Wi-Fi network (via OS
-        // WifiNetworkSuggestion or Android Saved Wi-Fi). This works in both foreground and
-        // background and avoids popping up a redundant system companion picker dialog.
-        val existingNet = findExistingDashNetwork()
+        // WifiNetworkSuggestion or Android Saved Wi-Fi). Adopting preferredNetwork or an existing
+        // network is instant (0ms) and avoids popping up a redundant system picker dialog.
+        val existingNet = preferredNetwork?.takeIf { isLikelyDashNetwork(it, checkStrict = true) }
+            ?: findExistingDashNetwork()
+        preferredNetwork = null
         if (existingNet != null) {
             Log.i(TAG, "Adopted already-connected bike Wi-Fi network: $existingNet")
             val passiveCb = buildCallback()
@@ -257,10 +282,8 @@ class DashWifiManager(
         //  • Do NOT pass a WifiNetworkSpecifier (Android 10–16 immediately rejects specifier
         //    requests from background apps with onUnavailable()).
         //  • DO acquire ensureWifiHoldLease() (specifier-free requestNetwork for TRANSPORT_WIFI
-        //    without NET_CAPABILITY_INTERNET) right away: this tells Android ConnectivityService
-        //    an app actively wants non-internet Wi-Fi, prompting WifiNetworkSelector to auto-join
-        //    our no-internet RE_* WifiNetworkSuggestion / Saved Wi-Fi even while mobile data is up!
-        //  • Poll across the full 42s Tripper boot/DHCP window so late DHCP completion is caught.
+        //    without NET_CAPABILITY_INTERNET) right away so Android auto-joins RE_* even with LTE up.
+        //  • Poll briskly (250ms for first 10s, then 500ms) so DHCP completion is adopted ASAP.
         if (pendingFromBackground) {
             ensureWifiHoldLease()
             val passiveCb = buildCallback()
@@ -270,8 +293,8 @@ class DashWifiManager(
                 Log.i(TAG, "Registered background Wi-Fi demand + callback for '$pendingSsid'")
                 reconnectJob?.cancel()
                 reconnectJob = scope.launch {
-                    repeat(56) {
-                        delay(750)
+                    repeat(104) { idx ->
+                        delay(if (idx < 40) 250L else 500L)
                         if (!wantConnected || _state.value.status == WifiConnStatus.CONNECTED) return@launch
                         findExistingDashNetwork()?.let { net ->
                             Log.i(TAG, "Background poll found active Dash Wi-Fi network: $net")
@@ -433,9 +456,19 @@ class DashWifiManager(
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun hasUnredactedDashSsid(network: Network): Boolean {
-        val s = resolveSsid(network)
-        if (s.isBlank()) return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false
+        val info = caps.transportInfo as? WifiInfo
+        val rawCapsSsid = info?.ssid.orEmpty().trim('"')
+        val rawConnSsid = runCatching {
+            @Suppress("DEPRECATION")
+            wifi.connectionInfo?.ssid.orEmpty().trim('"')
+        }.getOrDefault("")
+        val s = listOf(rawCapsSsid, rawConnSsid).firstOrNull {
+            it.isNotBlank() && it != WifiManagerUnknownSsid
+        } ?: return false
         val target = pendingSsid.ifBlank { DashConfig.get(context).ssid }
         return (target.isNotBlank() && !pendingPrefix && s == target) ||
             s.startsWith(DashConfig.DEFAULT_PREFIX)
@@ -448,9 +481,9 @@ class DashWifiManager(
             return
         }
         // Otherwise wait briefly for Tripper DHCP (192.168.1.x) AND give home 192.168.1.1 routers
-        // ~1s to pass internet validation so we never mistake home Wi-Fi for a redacted-SSID Dash!
+        // a brief moment to pass internet validation so we never mistake home Wi-Fi for the Dash.
         scope.launch {
-            for (waitMs in longArrayOf(400L, 600L, 900L, 1400L, 2200L)) {
+            for (waitMs in longArrayOf(250L, 350L, 600L, 1000L, 1600L)) {
                 delay(waitMs)
                 if (!wantConnected || _state.value.status == WifiConnStatus.CONNECTED) return@launch
                 if (isLikelyDashNetwork(network, checkStrict = true)) {
@@ -468,6 +501,21 @@ class DashWifiManager(
         Log.d(TAG, "onLinkPropertiesChanged net=$network addrs=$addrs")
         if (hasUnredactedDashSsid(network)) {
             promoteToConnected(network)
+            return
+        }
+        // When SSID is redacted in background, DHCP assigning 192.168.1.x / 192.168.43.x
+        // is our fastest signal: confirm !NET_CAPABILITY_VALIDATED after a short 300ms settle.
+        if (_state.value.status != WifiConnStatus.CONNECTED &&
+            addrs.any { it.startsWith("192.168.1.") || it.startsWith("192.168.43.") }
+        ) {
+            scope.launch {
+                delay(300L)
+                if (!wantConnected || _state.value.status == WifiConnStatus.CONNECTED) return@launch
+                if (isLikelyDashNetwork(network, checkStrict = true)) {
+                    Log.i(TAG, "Wi-Fi network $network verified as Dash on LinkProperties DHCP")
+                    promoteToConnected(network)
+                }
+            }
         }
     }
 

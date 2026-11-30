@@ -29,10 +29,16 @@ sealed class AuthEvent {
 class DashAuth(@Volatile var ssid: String) {
     private var modulus: BigInteger? = null
     private var exponent: BigInteger? = null
-    private var keySent = false
+    @Volatile private var keySent = false
 
     val hasPubKey: Boolean
         get() = modulus != null && exponent != null
+
+    @Volatile var lastKeyPacket: ByteArray? = null
+        private set
+
+    @Volatile var keySentAtMs: Long = 0L
+        private set
 
     var sessionKey: ByteArray? = null
         private set
@@ -50,16 +56,21 @@ class DashAuth(@Volatile var ssid: String) {
         val m = modulus; val e = exponent
         if (!keySent && m != null && e != null) {
             keySent = true
-            return AuthEvent.SendKey(buildKeyPacket(m, e))
+            val pkt = buildKeyPacket(m, e)
+            lastKeyPacket = pkt
+            keySentAtMs = System.currentTimeMillis()
+            return AuthEvent.SendKey(pkt)
         }
         return AuthEvent.None
     }
 
-    /** Re-arm after a 07 01 != 01 rejection so the dash can re-offer its pubkey. */
+    /** Re-arm after a 07 01 != 01 rejection or missed confirmation so the dash re-offers its pubkey. */
     fun reset() {
         modulus = null
         exponent = null
         keySent = false
+        lastKeyPacket = null
+        keySentAtMs = 0L
     }
 
     private fun buildKeyPacket(modulus: BigInteger, exponent: BigInteger): ByteArray {
