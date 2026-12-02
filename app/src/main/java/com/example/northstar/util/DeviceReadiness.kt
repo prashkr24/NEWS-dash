@@ -109,16 +109,42 @@ object DeviceReadiness {
     }
 
     /**
-     * True when all three Android 12–16 pocket auto-connect prerequisites are satisfied:
+     * True when Android's "Wi-Fi scanning" (Location → Location services → Wi-Fi scanning) is ON,
+     * allowing hardware PNO and background `startScan()` wakeups while locked in Deep Doze.
+     */
+    @Suppress("DEPRECATION")
+    fun isWifiScanAlwaysAvailable(ctx: Context): Boolean = runCatching {
+        val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+        wm.isScanAlwaysAvailable
+    }.getOrDefault(true)
+
+    /** 1-tap system dialog to enable background Wi-Fi scanning without leaving the app. */
+    @Suppress("DEPRECATION")
+    fun wifiScanAlwaysAvailableIntent(): Intent =
+        Intent(android.net.wifi.WifiManager.ACTION_REQUEST_SCAN_ALWAYS_AVAILABLE)
+
+    /** Opens Android Battery settings (where Nothing OS exposes 'Sleep standby optimization'). */
+    fun batterySettingsIntent(): Intent =
+        Intent(Intent.ACTION_POWER_USAGE_SUMMARY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    /** True when running on a Nothing Phone (Nothing OS has 'Sleep standby optimization' ON by default). */
+    fun isNothingDevice(): Boolean =
+        android.os.Build.MANUFACTURER.equals("Nothing", ignoreCase = true) ||
+            android.os.Build.BRAND.equals("Nothing", ignoreCase = true)
+
+    /**
+     * True when all Android 12–16 pocket auto-connect prerequisites are satisfied:
      *  1. Unrestricted battery (`isIgnoringBatteryOptimizations`) — grants FGS background start
      *     exemption and prevents Nothing OS / OxygenOS / One UI from freezing the app in pocket.
      *  2. Nearby Bluetooth (`BLUETOOTH_CONNECT` + `BLUETOOTH_SCAN`) — enables `ACL_CONNECTED`
      *     and hardware-offloaded BLE ignition wakeups to trigger screen-off Wi-Fi scans.
      *  3. Background location (`ACCESS_BACKGROUND_LOCATION`) — enables unredacted SSID matching,
      *     `WIFI_NETWORK_SUGGESTION_POST_CONNECTION`, and live screen-off GPS updates.
+     *  4. Background Wi-Fi scanning (`isWifiScanAlwaysAvailable`) — keeps Deep-Doze Wi-Fi scans alive.
      */
     fun isPocketAutoConnectReady(ctx: Context): Boolean =
         isIgnoringBatteryOptimizations(ctx) &&
             hasBluetoothIgnitionPermissions(ctx) &&
-            hasBackgroundLocationPermission(ctx)
+            hasBackgroundLocationPermission(ctx) &&
+            isWifiScanAlwaysAvailable(ctx)
 }

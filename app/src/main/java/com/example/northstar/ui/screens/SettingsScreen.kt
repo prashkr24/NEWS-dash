@@ -141,6 +141,9 @@ fun SettingsScreen(
         var bgLocOk by remember {
             mutableStateOf(com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(ctx))
         }
+        var wifiScanAlwaysOk by remember {
+            mutableStateOf(com.example.northstar.util.DeviceReadiness.isWifiScanAlwaysAvailable(ctx))
+        }
         var wifiSavedSsid by remember {
             mutableStateOf(com.example.northstar.data.DashPrefs.wifiSavedSsid(ctx))
         }
@@ -163,6 +166,12 @@ fun SettingsScreen(
             bgLocOk = com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(ctx)
             com.example.northstar.dash.FastReconnectManager.sync(ctx)
         }
+        val wifiScanSettingsLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) {
+            wifiScanAlwaysOk = com.example.northstar.util.DeviceReadiness.isWifiScanAlwaysAvailable(ctx)
+            com.example.northstar.dash.FastReconnectManager.sync(ctx)
+        }
         val saveSystemWifiLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.StartActivityForResult()
         ) { res ->
@@ -178,6 +187,7 @@ fun SettingsScreen(
                     batteryUnrestricted = com.example.northstar.util.DeviceReadiness.isIgnoringBatteryOptimizations(ctx)
                     btPermOk = com.example.northstar.util.DeviceReadiness.hasBluetoothIgnitionPermissions(ctx)
                     bgLocOk = com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(ctx)
+                    wifiScanAlwaysOk = com.example.northstar.util.DeviceReadiness.isWifiScanAlwaysAvailable(ctx)
                     wifiSavedSsid = com.example.northstar.data.DashPrefs.wifiSavedSsid(ctx)
                     mediaGranted = com.example.northstar.media.MediaInfoProvider.isAccessGranted(ctx)
                     // Re-sync background Wi-Fi & BLE watcher once permissions / notification access change
@@ -188,7 +198,8 @@ fun SettingsScreen(
             onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
         }
 
-        val pocketReady = batteryUnrestricted && btPermOk && bgLocOk
+        val pocketReady = batteryUnrestricted && btPermOk && bgLocOk && wifiScanAlwaysOk
+        val isNothingPhone = remember { com.example.northstar.util.DeviceReadiness.isNothingDevice() }
         val canSaveSystemWifi = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
             dashUi.ssid.isNotBlank()
         val isSavedToSystemWifi = canSaveSystemWifi && wifiSavedSsid == dashUi.ssid
@@ -228,10 +239,11 @@ fun SettingsScreen(
                 NorthstarIcons.Bt,
                 "Screen-Off Pocket Readiness",
                 sub = when {
-                    pocketReady -> "Ready · Unrestricted battery, Bluetooth wake & all-time GPS active"
+                    pocketReady -> "Ready · Unrestricted battery, BT/motion wake, Wi‑Fi scan & GPS active"
                     !batteryUnrestricted -> "Tap to set Battery to Unrestricted (stops OS pocket freeze)"
                     !btPermOk -> "Tap to allow Nearby Devices (wakes Wi‑Fi when bike BT links)"
-                    else -> "Tap to set Location to 'Allow all the time' for closed-app link"
+                    !bgLocOk -> "Tap to set Location to 'Allow all the time' for closed-app link"
+                    else -> "Tap to enable background Wi‑Fi scanning for deep-pocket wakeups"
                 },
                 control = {
                     NorthstarChip(
@@ -266,16 +278,37 @@ fun SettingsScreen(
                                     runCatching { ctx.startActivity(com.example.northstar.util.DeviceReadiness.appSettingsIntent(ctx)) }
                                 }
                             }
+                            !wifiScanAlwaysOk -> {
+                                runCatching {
+                                    wifiScanSettingsLauncher.launch(com.example.northstar.util.DeviceReadiness.wifiScanAlwaysAvailableIntent())
+                                }.onFailure {
+                                    runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                                }
+                            }
                         }
                     }
                 },
             )
+            if (wirelessAuto) {
+                NorthstarDivider(Modifier.padding(horizontal = 6.dp))
+                SettingRow(
+                    NorthstarIcons.Zap,
+                    if (isNothingPhone) "Nothing OS Deep-Standby Fix" else "Deep-Pocket Sleep Standby",
+                    "Turn OFF Battery → 'Sleep standby optimization' so Wi‑Fi stays awake after long pocket idle",
+                    control = {
+                        Icon(NorthstarIcons.ChevronRight, null, tint = TextLo, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        runCatching { ctx.startActivity(com.example.northstar.util.DeviceReadiness.batterySettingsIntent()) }
+                    },
+                )
+            }
             if (canSaveSystemWifi) {
                 NorthstarDivider(Modifier.padding(horizontal = 6.dp))
                 SettingRow(
                     NorthstarIcons.Wifi,
                     "Save ${dashUi.ssid} to System Wi‑Fi",
-                    if (isSavedToSystemWifi) "Saved · Android hardware PNO auto-joins ${dashUi.ssid} with screen off"
+                    if (isSavedToSystemWifi) "Saved · keep 'Auto‑connect' ON & choose 'Stay connected' on no-internet prompt"
                     else "Tap to add ${dashUi.ssid} to Android Saved Networks for instant pocket auto-join",
                     control = {
                         NorthstarChip(

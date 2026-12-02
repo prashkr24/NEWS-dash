@@ -168,11 +168,15 @@ class DashCallAndFlyoverTest {
     fun pocketAutoConnect_bootScheduleAndScanRateLimiterStayWithinAndroidQuota() {
         val checks = FastReconnectManager.buildPostIgnitionCheckDelaysSec()
         val scans = FastReconnectManager.buildWifiScanTriggerDelaysSec()
+        val motionScans = FastReconnectManager.buildMotionScanTriggerDelaysSec()
 
-        // Must span past 30s to catch Tripper Dash Linux cold boot (~15-30s after ignition)
-        assertTrue(checks.last() >= 40L)
+        // Must span to 60s to catch helmet-first BT link + Tripper Dash Linux cold boot
+        assertTrue(checks.last() >= 58L)
+        assertTrue(scans.last() >= 45L)
         // Android allows at most 4 background startScan() calls per 2-minute window
         assertTrue(scans.size <= 4)
+        // Motion wake uses at most 2 scans so 2 remain if Bluetooth connects moments later
+        assertTrue(motionScans.size <= 2)
 
         val history = mutableListOf<Long>()
         val t0 = 1_000_000L
@@ -183,9 +187,9 @@ class DashCallAndFlyoverTest {
             )
         }
         // 5th scan within 2 minutes must be throttled
-        assertFalse(FastReconnectManager.canTriggerBackgroundWifiScan(t0 + 40_000L, history))
-        // After 126s window expires, scans are permitted again
-        assertTrue(FastReconnectManager.canTriggerBackgroundWifiScan(t0 + 130_000L, history))
+        assertFalse(FastReconnectManager.canTriggerBackgroundWifiScan(t0 + 60_000L, history))
+        // After >125s from the first scan (+4s), scans are permitted again
+        assertTrue(FastReconnectManager.canTriggerBackgroundWifiScan(t0 + 135_000L, history))
     }
 
     @Test

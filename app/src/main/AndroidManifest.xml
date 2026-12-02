@@ -143,11 +143,16 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.net.wifi.action.WIFI_NETWORK_SUGGESTION_POST_CONNECTION" />
-                <action android:name="com.example.northstar.ACTION_WIFI_NET_AVAILABLE" />
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                <action android:name="android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" />
+                <action android:name="android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED" />
                 <action android:name="com.example.northstar.ACTION_BLE_BIKE_WAKE" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.example.northstar.ACTION_WIFI_NET_AVAILABLE" />
+                <data android:scheme="waydash" android:host="wifi-wake" />
             </intent-filter>
         </receiver>
 
