@@ -439,8 +439,14 @@ object FastReconnectManager {
         lastSessionEndMs = 0L
         ensureWatchersRegistered(appCtx)
         val vm = DashViewModel.getInstance(appCtx)
-        if (vm.ui.value.stage == ConnStage.STREAMING && !DashKeepAliveService.isRunning) {
-            DashKeepAliveService.start(appCtx, fromBackground = false)
+        val stage = vm.ui.value.stage
+        if (stage in listOf(ConnStage.STREAMING, ConnStage.WIFI, ConnStage.AUTH)) {
+            if (!DashKeepAliveService.isRunning || !DashKeepAliveService.hasLocationFgsType) {
+                DashKeepAliveService.start(appCtx, fromBackground = false)
+            }
+            if (stage == ConnStage.STREAMING) {
+                vm.onForegroundLocationUpgrade()
+            }
         }
         if (!isCurrentlyOnBikeWifi(appCtx)) {
             sync(appCtx, forceReset = false)

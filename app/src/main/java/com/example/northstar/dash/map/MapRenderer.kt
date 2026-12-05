@@ -357,7 +357,7 @@ class MapRenderer(private val tiles: TileProvider) {
             val fm = flyoverText.fontMetrics
             val textH = fm.descent - fm.ascent
             val pillH = padV * 2 + textH
-            val pillT = if (topCenterBottom > 0f) topCenterBottom + 6f else 22f
+            val pillT = if (topCenterBottom > 0f) topCenterBottom + 6f else 28f
             val maxW = (capsuleHalfSpan(w, pillT, pillH, inset = 15f) * 2f).coerceAtLeast(110f)
             val hasIcon = f.maneuverType != null || isFlyover
             val iconSlot = if (hasIcon) 20f else 0f
@@ -605,8 +605,9 @@ class MapRenderer(private val tiles: TileProvider) {
     ) {
         iconPath.reset()
         when {
-            flyover && labelText.contains("underpass", ignoreCase = true) -> {
-                // Downward ramp arrow into underpass
+            flyover && (labelText.contains("underpass", ignoreCase = true) ||
+                labelText.contains("underground", ignoreCase = true)) -> {
+                // Downward ramp arrow into underpass / underground
                 iconPath.moveTo(cx - 4f, cy - 5f)
                 iconPath.lineTo(cx + 3.5f, cy + 5f)
                 canvas.drawPath(iconPath, turnIconPaint)

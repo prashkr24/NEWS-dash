@@ -84,6 +84,7 @@ class DashSession(private val scope: CoroutineScope) {
     var onError:  ((String) -> Unit)? = null
 
     @Volatile var destinationName: String = "WayDash"
+    @Volatile var announceHostname: String = HOSTNAME
 
     private var sessionJob: Job? = null
     private var rxJob: Job? = null
@@ -231,7 +232,8 @@ class DashSession(private val scope: CoroutineScope) {
     // ── Internal ──────────────────────────────────────────────────────────
 
     private suspend fun sendInitialBurst(sock: DashSocket) {
-        for (pkt in DashCommands.initialBurst(HOSTNAME)) {
+        val host = announceHostname.trim().ifBlank { HOSTNAME }
+        for (pkt in DashCommands.initialBurst(host)) {
             sock.send(pkt)
             delay(BURST_PAUSE)
         }

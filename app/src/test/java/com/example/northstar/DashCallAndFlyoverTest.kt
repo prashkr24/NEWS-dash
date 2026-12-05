@@ -69,6 +69,45 @@ class DashCallAndFlyoverTest {
     }
 
     @Test
+    fun whatsappLockscreenRedactedAndGenericCustomCallCards_areDetectedAsIncomingUntilAnswered() {
+        // Android 15/16 lockscreen sensitive-notification masking on Nothing Phone 3:
+        // text becomes "contents hidden", actions/fullScreenIntent are stripped,
+        // leaving CATEGORY_CALL + FLAG_ONGOING_EVENT.
+        val redactedLocked = NorthstarNotificationListener.classifyCallState(
+            callTypeExtra = 0,
+            combinedTextLower = "whatsapp contents hidden",
+            actionTitlesLower = emptyList(),
+            hasFullScreenIntent = false,
+            flags = Notification.FLAG_ONGOING_EVENT,
+            isCategoryCall = true,
+        )
+        assertEquals(CallState.INCOMING, redactedLocked)
+
+        // Newer WhatsApp custom RemoteViews card showing "Voice call" without "Incoming"
+        val customVoiceCard = NorthstarNotificationListener.classifyCallState(
+            callTypeExtra = 0,
+            combinedTextLower = "rahul sharma voice call",
+            actionTitlesLower = emptyList(),
+            hasFullScreenIntent = false,
+            flags = Notification.FLAG_ONGOING_EVENT,
+            isCategoryCall = false,
+        )
+        assertEquals(CallState.INCOMING, customVoiceCard)
+
+        // Once answered (AudioManager switches to MODE_IN_COMMUNICATION), banner clears immediately
+        val answered = NorthstarNotificationListener.classifyCallState(
+            callTypeExtra = 0,
+            combinedTextLower = "whatsapp contents hidden",
+            actionTitlesLower = emptyList(),
+            hasFullScreenIntent = false,
+            flags = Notification.FLAG_ONGOING_EVENT,
+            isCategoryCall = true,
+            audioMode = android.media.AudioManager.MODE_IN_COMMUNICATION,
+        )
+        assertEquals(CallState.ONGOING_OR_OUTGOING, answered)
+    }
+
+    @Test
     fun flyoverEnricher_detectsUnnamedStraightFlyoverAndIgnoresCrossBridge() {
         // 1 km due-east corridor along Outer Ring Road (no "Flyover" in road name, no turn steps)
         val pts = (0..20).map { i -> GeoPoint(12.9200, 77.6400 + i * 0.00045) } // ~50 m per vertex -> ~1000 m
@@ -158,10 +197,25 @@ class DashCallAndFlyoverTest {
     }
 
     @Test
-    fun flyoverDetector_textPatterns() {
+    fun flyoverDetector_textPatternsAndShortDashPillLabels() {
         assertEquals("Take the flyover", FlyoverDetector.hint("Hebbal ROB"))
         assertEquals("Keep to the underpass", FlyoverDetector.hint("Kundalahalli Underpass"))
+        assertEquals("Keep to the underground", FlyoverDetector.hint("MG Road Underground Tunnel"))
         assertEquals("Keep to service road", FlyoverDetector.hint("Outer Ring Road Service Rd"))
+
+        // Short 1-word top pill labels on the round Tripper Dash (never truncated with ellipsis)
+        assertEquals("Flyover", FlyoverDetector.shortPillLabel("Take the flyover"))
+        assertEquals("Underpass", FlyoverDetector.shortPillLabel("Keep to the underpass"))
+        assertEquals("Underground", FlyoverDetector.shortPillLabel("Keep to the underground"))
+        assertEquals("Bridge", FlyoverDetector.shortPillLabel("Take the bridge"))
+        assertEquals("Service road", FlyoverDetector.shortPillLabel("Keep to service road"))
+    }
+
+    @Test
+    fun welcomeTitleFormatting_addsWelcomeWithoutDuplicatingPrefix() {
+        assertEquals("Welcome Prashant", com.example.northstar.data.DashPrefs.formatWelcomeTitle("Prashant"))
+        assertEquals("Welcome Prashant", com.example.northstar.data.DashPrefs.formatWelcomeTitle("Welcome Prashant"))
+        assertEquals("Hey Prashant", com.example.northstar.data.DashPrefs.formatWelcomeTitle("Hey Prashant"))
     }
 
     @Test

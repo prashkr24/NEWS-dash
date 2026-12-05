@@ -42,6 +42,8 @@ class DashKeepAliveService : Service() {
 
         @Volatile var isRunning = false
             private set
+        @Volatile var hasLocationFgsType = false
+            private set
         @Volatile private var activeInstance: DashKeepAliveService? = null
         @Volatile private var currentTitle = "WayDash — linking to Tripper Dash…"
         @Volatile private var currentText = "Connecting Wi-Fi & authenticating Dash"
@@ -216,6 +218,7 @@ class DashKeepAliveService : Service() {
                 com.example.northstar.dash.FastReconnectManager.notifyManualDisconnect()
                 com.example.northstar.viewmodel.DashViewModel.getInstance(applicationContext).disconnect()
                 isRunning = false
+                hasLocationFgsType = false
                 activeInstance = null
                 releaseSessionLocks()
                 stopSelf()
@@ -223,6 +226,7 @@ class DashKeepAliveService : Service() {
             }
             ACTION_STOP -> {
                 isRunning = false
+                hasLocationFgsType = false
                 activeInstance = null
                 releaseSessionLocks()
                 stopSelf()
@@ -244,29 +248,38 @@ class DashKeepAliveService : Service() {
         val notif = buildNotificationStatic(this)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                val canUseLocationType = hasLocationPermission() &&
-                    (!fromBackground || com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(this))
-                if (canUseLocationType) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                // Always request FOREGROUND_SERVICE_TYPE_LOCATION whenever location permission is
+                // granted: on Android 14–16, battery-optimization exemption (Unrestricted) AND
+                // ACCESS_BACKGROUND_LOCATION both authorize starting location FGS from background,
+                // which keeps screen-off pocket GPS alive without throttling!
+                val wantLoc = hasLocationPermission()
+                val primaryType = if (wantLoc) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 }
                 try {
-                    startForeground(NOTIF_ID, notif, type)
+                    startForeground(NOTIF_ID, notif, primaryType)
+                    hasLocationFgsType = wantLoc
                 } catch (sec: SecurityException) {
-                    // Android 14+ rejects FOREGROUND_SERVICE_TYPE_LOCATION when started from a
-                    // closed-app background callback if the user only granted "While using the app".
-                    // Fall back to CONNECTED_DEVICE so the background connection still succeeds.
+                    // Fallback to CONNECTED_DEVICE if OS rejected LOCATION from background;
+                    // onAppForegrounded() will automatically upgrade hasLocationFgsType to true
+                    // if the rider opens the app.
                     Log.w(TAG, "FGS with LOCATION rejected (${sec.message}); falling back to CONNECTED_DEVICE")
                     startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                    hasLocationFgsType = false
                 }
             } else {
                 startForeground(NOTIF_ID, notif)
+                hasLocationFgsType = hasLocationPermission()
             }
             isRunning = true
             acquireLocks()
-            Log.i(TAG, "Foreground service up — wake+wifi+multicast locks held (fromBg=$fromBackground)")
+            Log.i(TAG, "Foreground service up — wake+wifi+multicast locks held (fromBg=$fromBackground, locFgs=$hasLocationFgsType)")
         } catch (e: Exception) {
             isRunning = false
+            hasLocationFgsType = false
             Log.e(TAG, "Foreground service start failed — fallback session locks remain active", e)
             com.example.northstar.util.Telemetry.recordNonFatal(e, "DashKeepAliveService.startForegroundLocks")
             stopSelf()
@@ -321,6 +334,7 @@ class DashKeepAliveService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        hasLocationFgsType = false
         if (activeInstance === this) activeInstance = null
         releaseLocks()
         Log.i(TAG, "Foreground service stopped — locks released")

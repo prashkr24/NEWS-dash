@@ -13,16 +13,33 @@ package com.example.northstar.dash.nav
  */
 object FlyoverDetector {
 
-    /** Hint label for an elevated/bridge/underpass/service-road step, or null when none applies. */
+    /** Hint label for an elevated/bridge/underpass/underground/service-road step, or null when none applies. */
     fun hint(vararg names: String?): String? {
         val text = names.filterNotNull().joinToString(" ").lowercase()
         if (text.isBlank()) return null
         return when {
-            SERVICE_RD.containsMatchIn(text) -> "Keep to service road"
-            UNDERPASS.containsMatchIn(text)  -> "Keep to the underpass"
-            FLYOVER.containsMatchIn(text)    -> "Take the flyover"
-            BRIDGE.containsMatchIn(text)     -> "Take the bridge"
+            SERVICE_RD.containsMatchIn(text)  -> "Keep to service road"
+            UNDERGROUND.containsMatchIn(text) -> "Keep to the underground"
+            UNDERPASS.containsMatchIn(text)   -> "Keep to the underpass"
+            FLYOVER.containsMatchIn(text)     -> "Take the flyover"
+            BRIDGE.containsMatchIn(text)      -> "Take the bridge"
             else -> null
+        }
+    }
+
+    /**
+     * Ultra-compact 1-word label for the round Tripper Dash top dome pill so it never truncates
+     * with an ellipsis (`…`), while full spoken guidance remains in [Maneuver.instruction].
+     */
+    fun shortPillLabel(instruction: String): String {
+        val lower = instruction.lowercase()
+        return when {
+            UNDERGROUND.containsMatchIn(lower) -> "Underground"
+            UNDERPASS.containsMatchIn(lower)   -> "Underpass"
+            SERVICE_RD.containsMatchIn(lower) || lower.contains("service") -> "Service road"
+            FLYOVER.containsMatchIn(lower)     -> "Flyover"
+            BRIDGE.containsMatchIn(lower)      -> "Bridge"
+            else                               -> "Flyover"
         }
     }
 
@@ -40,9 +57,14 @@ object FlyoverDetector {
         "\\bbridge\\b|\\bbrg\\b|\\bbr\\.?\\b"
     )
 
-    // "RUB" (road under bridge), "underpass", "subway" (e.g. Andheri Subway), "tunnel"
+    // "RUB" (road under bridge), "underpass", "underbridge", "subway" (e.g. Andheri Subway)
     private val UNDERPASS = Regex(
-        "\\brub\\b|\\bunder[ -]?pass\\b|\\bunder[ -]?bridge\\b|\\bsub[ -]?way\\b|\\btunnel\\b"
+        "\\brub\\b|\\bunder[ -]?pass\\b|\\bunder[ -]?bridge\\b|\\bsub[ -]?way\\b"
+    )
+
+    // "underground" / "tunnel"
+    private val UNDERGROUND = Regex(
+        "\\bunder[ -]?ground\\b|\\btunnel\\b"
     )
 
     // Explicit parallel ground slip/service road alongside an arterial highway/flyover

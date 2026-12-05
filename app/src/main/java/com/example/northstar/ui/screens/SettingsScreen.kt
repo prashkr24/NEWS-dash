@@ -59,6 +59,14 @@ fun SettingsScreen(
     var ssidInput by remember(dashUi.ssid) { mutableStateOf(dashUi.ssid) }
     var passInput by remember(dashUi.wifiPassword) { mutableStateOf(dashUi.wifiPassword) }
 
+    var welcomeName by remember { mutableStateOf(com.example.northstar.data.DashPrefs.welcomeName(ctx)) }
+    var welcomeAnim by remember { mutableStateOf(com.example.northstar.data.DashPrefs.welcomeAnimEnabled(ctx)) }
+    var handshakeName by remember { mutableStateOf(com.example.northstar.data.DashPrefs.handshakeName(ctx)) }
+    var showWelcomeModal by remember { mutableStateOf(false) }
+    var welcomeNameInput by remember { mutableStateOf(welcomeName) }
+    var welcomeAnimInput by remember { mutableStateOf(welcomeAnim) }
+    var handshakeNameInput by remember { mutableStateOf(handshakeName) }
+
     val voiceManager = remember { com.example.northstar.dash.nav.VoiceManager.get(ctx) }
     val voiceMode by voiceManager.mode.collectAsState()
     val voice = when (voiceMode) {
@@ -338,6 +346,22 @@ fun SettingsScreen(
             )
             NorthstarDivider(Modifier.padding(horizontal = 6.dp))
             SettingRow(
+                NorthstarIcons.Dash,
+                "Dash Welcome Greeting",
+                if (welcomeAnim) "Animated '${com.example.northstar.data.DashPrefs.formatWelcomeTitle(welcomeName)}' · Tap to customize"
+                else "Banner off · Handshake '${handshakeName}' · Tap to customize",
+                control = {
+                    Icon(NorthstarIcons.ChevronRight, null, tint = TextLo, modifier = Modifier.size(18.dp))
+                },
+                onClick = {
+                    welcomeNameInput = welcomeName
+                    welcomeAnimInput = welcomeAnim
+                    handshakeNameInput = handshakeName
+                    showWelcomeModal = true
+                },
+            )
+            NorthstarDivider(Modifier.padding(horizontal = 6.dp))
+            SettingRow(
                 NorthstarIcons.Gear,
                 "Dash Wi‑Fi SSID & Password",
                 if (dashUi.ssid.isNotBlank()) "Paired: ${dashUi.ssid} · Tap to edit or forget"
@@ -560,6 +584,104 @@ fun SettingsScreen(
                 NorthstarBtn(
                     "Cancel",
                     onClick = { showWifiConfigModal = false },
+                    variant = BtnVariant.Ghost,
+                    size = BtnSize.Sm,
+                )
+            },
+        )
+    }
+
+    if (showWelcomeModal) {
+        val previewBanner = com.example.northstar.data.DashPrefs.formatWelcomeTitle(welcomeNameInput)
+        val previewHandshake = handshakeNameInput.trim().ifBlank { com.example.northstar.data.DashPrefs.DEFAULT_HANDSHAKE_NAME }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showWelcomeModal = false },
+            containerColor = Surf1,
+            title = { Text("Dash Welcome Greeting", color = TextHi, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text("Animated Welcome Banner", color = TextHi, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Plays '$previewBanner' with gold sweep animation when map opens",
+                                color = TextLo, fontSize = 11.5.sp,
+                            )
+                        }
+                        NorthstarToggle(welcomeAnimInput) { welcomeAnimInput = it }
+                    }
+                    Column {
+                        Text("RIDER NAME OR GREETING", color = TextLo, fontSize = 11.sp, fontFamily = GeistMonoFamily)
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Surf2)
+                                .border(1.dp, Line2, RoundedCornerShape(10.dp))
+                                .padding(11.dp),
+                        ) {
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = welcomeNameInput,
+                                onValueChange = { welcomeNameInput = it },
+                                textStyle = androidx.compose.ui.text.TextStyle(color = TextHi, fontSize = 14.sp, fontFamily = GeistMonoFamily),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(BravaBright),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                    Column {
+                        Text("HANDSHAKE LABEL (\"You're connected to …\")", color = TextLo, fontSize = 11.sp, fontFamily = GeistMonoFamily)
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Surf2)
+                                .border(1.dp, Line2, RoundedCornerShape(10.dp))
+                                .padding(11.dp),
+                        ) {
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = handshakeNameInput,
+                                onValueChange = { handshakeNameInput = it },
+                                textStyle = androidx.compose.ui.text.TextStyle(color = TextHi, fontSize = 14.sp, fontFamily = GeistMonoFamily),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(BravaBright),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Text(
+                            "Royal Enfield's 1s black handshake screen shows: \"You're connected to $previewHandshake\"",
+                            color = TextLo, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                NorthstarBtn(
+                    "Save",
+                    onClick = {
+                        val savedWelcome = welcomeNameInput.trim().ifBlank { com.example.northstar.data.DashPrefs.DEFAULT_WELCOME_NAME }
+                        val savedHandshake = handshakeNameInput.trim().ifBlank { com.example.northstar.data.DashPrefs.DEFAULT_HANDSHAKE_NAME }
+                        com.example.northstar.data.DashPrefs.setWelcomeName(ctx, savedWelcome)
+                        com.example.northstar.data.DashPrefs.setWelcomeAnimEnabled(ctx, welcomeAnimInput)
+                        com.example.northstar.data.DashPrefs.setHandshakeName(ctx, savedHandshake)
+                        welcomeName = savedWelcome
+                        welcomeAnim = welcomeAnimInput
+                        handshakeName = savedHandshake
+                        dashVm.refreshGreetingPrefs(replayIfStreaming = true)
+                        showWelcomeModal = false
+                    },
+                    variant = BtnVariant.Primary,
+                    size = BtnSize.Sm,
+                )
+            },
+            dismissButton = {
+                NorthstarBtn(
+                    "Cancel",
+                    onClick = { showWelcomeModal = false },
                     variant = BtnVariant.Ghost,
                     size = BtnSize.Sm,
                 )

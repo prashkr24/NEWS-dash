@@ -254,8 +254,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // Back to 4 fps to MATCH the dash exactly (measured at ~3.7 fps). The
         // 12 fps experiment was smoother but ~3× the 2.4 GHz WiFi load, which stresses the dash AP and
         // its BT coexistence; 4 fps is the proven-stable envelope the dash decoder never overruns.
+        private const val FRAME_MS_WELCOME = 125L  // ~8 fps for the 4.6s welcome animation (under 12 fps ceiling)
         private const val FRAME_MS_ACTIVE = 250L   // 4 fps while moving — matched
         private const val FRAME_MS_IDLE   = 500L   // 2 fps when static — RE low profile
+        private const val WELCOME_DURATION_MS = 4_600L
         // Stay on the fast profile this long after the last visible change, so brief pauses (e.g.
         // between joystick nudges, or a GPS fix gap) don't flap the cadence back and forth.
         private const val MOTION_HOLD_MS  = 1_500L
@@ -307,6 +309,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         if (instance == null) instance = this
+        session.announceHostname = com.example.northstar.data.DashPrefs.handshakeName(app)
         // Reflect the rider's stored dash WiFi config (SSID may be blank until discovered).
         _ui.update { it.copy(ssid = dashConfig.ssid, wifiPassword = dashConfig.password) }
 
@@ -506,6 +509,26 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Re-subscribes unbatched Fused+GPS location providers once Foreground Service upgrades to LOCATION type. */
+    fun onForegroundLocationUpgrade() {
+        location.restartSubscriptions()
+    }
+
+    /**
+     * Refreshes the K1G handshake device name (`hostnameAnnounce`) and, if currently streaming
+     * with the welcome animation enabled, replays the animated welcome banner on the live Dash.
+     */
+    fun refreshGreetingPrefs(replayIfStreaming: Boolean = true) {
+        val app = getApplication<Application>()
+        session.announceHostname = com.example.northstar.data.DashPrefs.handshakeName(app)
+        if (replayIfStreaming && session.state.value == DashState.STREAMING) {
+            welcomeAnimStartMs = if (com.example.northstar.data.DashPrefs.welcomeAnimEnabled(app)) {
+                System.currentTimeMillis()
+            } else 0L
+            lastSignature = ""
+        }
+    }
+
     /**
      * Called by [com.example.northstar.dash.FastReconnectManager] when Android delivers a live
      * `RE_*` Wi-Fi [android.net.Network] while WayDash is already in [ConnStage.WIFI] or
@@ -601,6 +624,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         isBackgroundAttempt = fromBackground
         authAttempts = 0
         everStreamed = false
+        session.announceHostname = com.example.northstar.data.DashPrefs.handshakeName(getApplication())
         _ui.update { it.copy(errorMessage = null, retryAttempt = 0, needsWifiOn = false) }
 
         // The dash link needs the Wi‑Fi radio on (WifiNetworkSpecifier joins it as a separate
@@ -972,6 +996,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         lastSignature = ""
         // Fresh camera so it snaps to the first fix instead of gliding from a stale spot.
         camInit = false; lastTickNs = 0L; lastFixTime = 0L; heldRider = null
+        fixWallMs = location.lastFixWallMs
+        welcomeAnimStartMs = if (com.example.northstar.data.DashPrefs.welcomeAnimEnabled(getApplication())) {
+            System.currentTimeMillis()
+        } else 0L
 
         session.startStreaming()
         startMediaForwarding()
@@ -997,10 +1025,15 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val changed = tick()
                     val nowMs = System.currentTimeMillis()
-                    if (changed) lastChangeMs = nowMs
+                    val inWelcome = isWelcomeAnimActive(nowMs)
+                    if (changed || inWelcome) lastChangeMs = nowMs
                     // Active while the map changed recently; idle once it's been still for MOTION_HOLD_MS.
-                    val active = nowMs - lastChangeMs < MOTION_HOLD_MS
-                    frameMs = if (active) FRAME_MS_ACTIVE else FRAME_MS_IDLE
+                    val active = inWelcome || (nowMs - lastChangeMs < MOTION_HOLD_MS)
+                    frameMs = when {
+                        inWelcome -> FRAME_MS_WELCOME
+                        active    -> FRAME_MS_ACTIVE
+                        else      -> FRAME_MS_IDLE
+                    }
                     val bmp = frameBitmap
                     val enc = encoder
                     if (bmp != null && enc != null) {
@@ -1171,13 +1204,30 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // Recompute the route if the rider has clearly left it for a few seconds.
         maybeReroute(offRoute, loc)
 
-        // GPS health: LOST if no fresh fix for a few seconds (or none at all), WEAK if the fix is
-        // imprecise or coming in slowly, else GOOD. Drives the on-dash indicator and marker colour.
-        val fixAgeMs = if (fixWallMs > 0L) System.currentTimeMillis() - fixWallMs else Long.MAX_VALUE
+        // Screen-off & stationary-aware GPS health:
+        //  • Actively nudge FUSED/GPS if no callback arrived in >3.5s (screen-off Android GNSS
+        //    often suppresses duplicate callbacks while stationary at a red light!).
+        //  • Avoid hair-trigger 2.5s/4.0s alarms that falsely cried "GPS weak" → "GPS lost" the
+        //    instant the phone screen was locked in the rider's pocket.
+        val nowTickMs = System.currentTimeMillis()
+        val effectiveWallMs = maxOf(fixWallMs, location.lastFixWallMs)
+        val fixAgeMs = if (effectiveWallMs > 0L) nowTickMs - effectiveWallMs else Long.MAX_VALUE
+        if (fixAgeMs > 3_500L) {
+            location.refreshIfStale(3_500L)
+        }
+        val stationary = (loc?.speed ?: fixSpeed) < 1.2f
         gpsStatus = when {
-            loc == null || fixAgeMs > 4_000 -> GpsStatus.LOST
-            loc.accuracy > 25f || gpsFixIntervalMs > 2_500 -> GpsStatus.WEAK
-            else -> GpsStatus.GOOD
+            loc == null -> GpsStatus.LOST
+            stationary -> when {
+                fixAgeMs > 90_000L || loc.accuracy > 110f -> GpsStatus.LOST
+                fixAgeMs > 45_000L || loc.accuracy > 65f  -> GpsStatus.WEAK
+                else                                      -> GpsStatus.GOOD
+            }
+            else -> when {
+                fixAgeMs > 20_000L || loc.accuracy > 100f -> GpsStatus.LOST
+                fixAgeMs > 10_000L || loc.accuracy > 50f  -> GpsStatus.WEAK
+                else                                      -> GpsStatus.GOOD
+            }
         }
 
         // Publish nav figures to the phone UI.
@@ -1330,6 +1380,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             // Include the incoming-call caller + source so cellular & WhatsApp calls redraw immediately.
             val activeCall = com.example.northstar.media.CallInfoProvider.incomingCall.value?.takeIf { it.incoming }
             append(activeCall?.caller ?: ""); append(activeCall?.source ?: "")
+            if (isWelcomeAnimActive(nowTickMs)) {
+                append("W").append((nowTickMs - welcomeAnimStartMs) / 80L)
+            }
         }
         val now = System.currentTimeMillis()
         // A genuine content change (not the periodic forced refresh) is what marks the map as
@@ -1410,7 +1463,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(etaArrivalMs))
         else null
         val dashAlert = com.example.northstar.dash.DashAlertBus.active()
-        val callBottom = activeIncomingCallBottom(bmp.width)
+        val topOverlayBottom = activeTopOverlayBottom(bmp.width)
         val nextMan = if (route != null && ! _ui.value.offRoute) lastNextManeuver else null
         val (dashManText, dashManType, dashManFlyover) = buildDashManeuverChip(nextMan, lastNextTurnM)
 
@@ -1443,7 +1496,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             etaSecondary = etaSecondary,
             gpsWeak = gpsStatus == GpsStatus.WEAK,
             gpsLost = gpsStatus == GpsStatus.LOST,
-            reservedTopCenterBottom = callBottom,
+            reservedTopCenterBottom = topOverlayBottom,
         )
         val canvas = Canvas(bmp)
         // EXPERIMENTAL MapLibre 3D base layer. Only when the rider selected it AND a snapshot
@@ -1474,8 +1527,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Concise upcoming turn / flyover guidance for the top-centre dome chip:
-     * - Flyover / bridge / underpass / service-road hints appear within 550 m (amber chip),
-     *   displaying "Now" inside 25 m so guidance holds smoothly onto the entry ramp.
+     * - Grade-separated hints appear within 550 m (amber chip) using crisp 1-word labels
+     *   (`"Flyover"`, `"Underpass"`, `"Underground"`, `"Bridge"`, `"Service road"`) so they
+     *   never truncate with `…` inside the curved circular bezel.
      * - Real turns / roundabouts / U-turns appear within 350 m (dark chip + vector arrow).
      */
     private fun buildDashManeuverChip(
@@ -1484,8 +1538,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     ): Triple<String?, com.example.northstar.dash.nav.ManeuverType?, Boolean> {
         if (m == null) return Triple(null, null, false)
         if (m.flyover && distM <= 550.0) {
-            val distLabel = if (distM < 25.0) "Now" else fmtDist(distM)
-            return Triple("${m.instruction} · $distLabel", m.type, true)
+            val shortPill = com.example.northstar.dash.nav.FlyoverDetector.shortPillLabel(m.instruction)
+            return Triple(shortPill, m.type, true)
         }
         val t = m.type
         if (t == com.example.northstar.dash.nav.ManeuverType.CONTINUE ||
@@ -1522,65 +1576,176 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val ovSub by lazy { android.graphics.Paint().apply {
         color = 0xFF93C5FD.toInt(); isAntiAlias = true; textSize = 10.5f; isFakeBoldText = true
         textAlign = android.graphics.Paint.Align.CENTER } }
+    private val welcomeSweepPaint by lazy { android.graphics.Paint().apply {
+        isAntiAlias = true; style = android.graphics.Paint.Style.FILL
+    } }
+    private val welcomeDotPaint by lazy { android.graphics.Paint().apply {
+        isAntiAlias = true; style = android.graphics.Paint.Style.FILL
+    } }
 
-    /** Bottom Y of the incoming-call banner when active (0f when idle), so HUD pills stack cleanly below it. */
-    private fun activeIncomingCallBottom(w: Int): Float {
-        val call = com.example.northstar.media.CallInfoProvider.incomingCall.value
-        if (call == null || !call.incoming) return 0f
+    @Volatile private var welcomeAnimStartMs = 0L
+
+    private fun isWelcomeAnimActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        welcomeAnimStartMs > 0L && (nowMs - welcomeAnimStartMs) in 0L..WELCOME_DURATION_MS
+
+    /** Bottom Y of the active top-centre banner (incoming call or welcome card), 0f when idle. */
+    private fun activeTopOverlayBottom(w: Int): Float {
         val now = System.currentTimeMillis()
-        if (callOverlaySinceMs != 0L && now - callOverlaySinceMs > 60_000) return 0f
-        val fmName = ovTitle.fontMetrics
-        val nameH = fmName.descent - fmName.ascent
-        val cardH = 18f + 13f + 4f + nameH
-        return 36f + cardH
+        val call = com.example.northstar.media.CallInfoProvider.incomingCall.value
+        if (call != null && call.incoming && (callOverlaySinceMs == 0L || now - callOverlaySinceMs <= 60_000)) {
+            val fmName = ovTitle.fontMetrics
+            val nameH = fmName.descent - fmName.ascent
+            val cardH = 18f + 13f + 4f + nameH
+            return 36f + cardH
+        }
+        if (isWelcomeAnimActive(now)) {
+            val fmName = ovTitle.fontMetrics
+            val nameH = fmName.descent - fmName.ascent
+            val cardH = 22f + 13f + 4f + nameH
+            return 38f + cardH
+        }
+        return 0f
     }
 
     /**
-     * Draw the INCOMING-call alert banner onto the projected frame (cellular + WhatsApp/VoIP).
-     * Clean 2-line display-only card (source eyebrow + caller name) — no UP/DN button prompts.
+     * Draw top-centre cockpit overlays onto the projected frame:
+     *  1. Live INCOMING-call alert banner (cellular + WhatsApp/VoIP, display-only).
+     *  2. Animated "Welcome Prashant" greeting banner during the first 4.6s after connecting.
      */
     private fun drawDashOverlays(canvas: Canvas, w: Int, h: Int) {
-        val call = com.example.northstar.media.CallInfoProvider.incomingCall.value
-        if (call == null || !call.incoming) { callOverlaySinceMs = 0L; return }
-        // Failsafe TTL: if the dialer/VoIP notification-removed event never reaches us,
-        // stop drawing after 60s of continuous ringing.
         val now = System.currentTimeMillis()
-        if (callOverlaySinceMs == 0L) callOverlaySinceMs = now
-        if (now - callOverlaySinceMs > 60_000) return
+        val call = com.example.northstar.media.CallInfoProvider.incomingCall.value
+        if (call != null && call.incoming) {
+            if (callOverlaySinceMs == 0L) callOverlaySinceMs = now
+            if (now - callOverlaySinceMs <= 60_000) {
+                val isWhatsApp = call.source.startsWith("WhatsApp", ignoreCase = true)
+                val header = when {
+                    call.source.isNotBlank() && call.source.endsWith("call", ignoreCase = true) ->
+                        call.source.uppercase()
+                    call.source.isNotBlank() -> "${call.source} call".uppercase()
+                    else -> "INCOMING CALL"
+                }
+                val name = ellipsizeOverlay(call.caller, 18)
 
-        val isWhatsApp = call.source.startsWith("WhatsApp", ignoreCase = true)
-        val header = when {
-            call.source.isNotBlank() && call.source.endsWith("call", ignoreCase = true) ->
-                call.source.uppercase()
-            call.source.isNotBlank() -> "${call.source} call".uppercase()
-            else -> "INCOMING CALL"
+                // Emerald accent for WhatsApp calls; Brava blue for cellular & other calls.
+                ovBg.color = 0xEC0B0E14.toInt()
+                ovRing.color = if (isWhatsApp) 0xFF25D366.toInt() else 0xFF2E7CF6.toInt()
+                ovSub.color  = if (isWhatsApp) 0xFF4ADE80.toInt() else 0xFF93C5FD.toInt()
+                ovTitle.color = android.graphics.Color.WHITE
+
+                val padH = 18f; val padV = 9f
+                val fmName = ovTitle.fontMetrics
+                val nameH = fmName.descent - fmName.ascent
+                val subH = 13f
+                val top = 36f // safely inside the 526×526 circular bezel arc
+                val rSafe = (w / 2f) - 16f
+                val dyCorner = (top + 16f) - (w / 2f)
+                val maxHalfW = kotlin.math.sqrt((rSafe * rSafe - dyCorner * dyCorner).coerceAtLeast(0f))
+                val maxCardW = (maxHalfW * 2f).coerceAtLeast(150f)
+                val cardW = (maxOf(ovTitle.measureText(name), ovSub.measureText(header) + 14f) + padH * 2)
+                    .coerceAtMost(maxCardW)
+                val cardH = padV * 2 + subH + 4f + nameH
+                val cxp = w / 2f
+                callRect.set(cxp - cardW / 2f, top, cxp + cardW / 2f, top + cardH)
+                canvas.drawRoundRect(callRect, 16f, 16f, ovBg)
+                canvas.drawRoundRect(callRect, 16f, 16f, ovRing)
+                canvas.drawText(header, cxp, top + padV - ovSub.fontMetrics.ascent, ovSub)
+                canvas.drawText(name, cxp, top + padV + subH + 4f - fmName.ascent, ovTitle)
+                return
+            }
+        } else {
+            callOverlaySinceMs = 0L
         }
-        val name = ellipsizeOverlay(call.caller, 18)
 
-        // Emerald accent for WhatsApp calls; Brava blue for cellular & other calls.
-        ovRing.color = if (isWhatsApp) 0xFF25D366.toInt() else 0xFF2E7CF6.toInt()
-        ovSub.color  = if (isWhatsApp) 0xFF4ADE80.toInt() else 0xFF93C5FD.toInt()
+        if (isWelcomeAnimActive(now)) {
+            drawWelcomeOverlay(canvas, w, now - welcomeAnimStartMs)
+        }
+    }
 
-        val padH = 18f; val padV = 9f
+    /**
+     * Renders an animated cockpit greeting card ("Welcome Prashant") over the map for the first
+     * [WELCOME_DURATION_MS] of a ride session:
+     *  • Cubic ease-out slide-down + expand entrance (0..650ms)
+     *  • Pulsing emerald live beacon + animated Royal Gold light-sweep bar across the card base
+     *  • Smooth upward glide + alpha fade-out (3850..4600ms)
+     */
+    private fun drawWelcomeOverlay(canvas: Canvas, w: Int, elapsedMs: Long) {
+        val progress = (elapsedMs.toFloat() / WELCOME_DURATION_MS.toFloat()).coerceIn(0f, 1f)
+        val enterT = (elapsedMs / 650f).coerceIn(0f, 1f)
+        val enterEase = 1f - (1f - enterT) * (1f - enterT) * (1f - enterT)
+        val exitT = ((elapsedMs - (WELCOME_DURATION_MS - 750L)).coerceAtLeast(0L) / 750f).coerceIn(0f, 1f)
+        val exitEase = exitT * exitT
+        val alpha = ((enterEase * (1f - exitEase)) * 255f).toInt().coerceIn(0, 255)
+        if (alpha <= 6) return
+
+        val app = getApplication<Application>()
+        val rawName = com.example.northstar.data.DashPrefs.welcomeName(app)
+        val title = ellipsizeOverlay(com.example.northstar.data.DashPrefs.formatWelcomeTitle(rawName), 22)
+        val eyebrow = "WAYDASH · READY TO RIDE"
+
+        val padH = 20f; val padV = 10f
         val fmName = ovTitle.fontMetrics
         val nameH = fmName.descent - fmName.ascent
         val subH = 13f
-        val top = 36f // safely inside the 526×526 circular bezel arc
-        val rSafe = (w / 2f) - 16f
-        val dyCorner = (top + 16f) - (w / 2f)
+        val top = 16f + 22f * enterEase - 14f * exitEase
+        val rSafe = (w / 2f) - 18f
+        val dyCorner = (38f + 16f) - (w / 2f)
         val maxHalfW = kotlin.math.sqrt((rSafe * rSafe - dyCorner * dyCorner).coerceAtLeast(0f))
-        val maxCardW = (maxHalfW * 2f).coerceAtLeast(150f)
-        val cardW = (maxOf(ovTitle.measureText(name), ovSub.measureText(header) + 14f) + padH * 2)
+        val maxCardW = (maxHalfW * 2f).coerceAtLeast(170f)
+        val fullCardW = (maxOf(ovTitle.measureText(title), ovSub.measureText(eyebrow) + 22f) + padH * 2)
             .coerceAtMost(maxCardW)
-        val cardH = padV * 2 + subH + 4f + nameH
+        val widthScale = 0.90f + 0.10f * enterEase
+        val cardW = fullCardW * widthScale
+        val cardH = padV * 2 + subH + 4f + nameH + 4f
         val cxp = w / 2f
+
         callRect.set(cxp - cardW / 2f, top, cxp + cardW / 2f, top + cardH)
-        canvas.drawRoundRect(callRect, 16f, 16f, ovBg)
-        canvas.drawRoundRect(callRect, 16f, 16f, ovRing)
-        canvas.drawText(header, cxp, top + padV - ovSub.fontMetrics.ascent, ovSub)
-        canvas.drawText(name, cxp, top + padV + subH + 4f - fmName.ascent, ovTitle)
+        ovBg.color = android.graphics.Color.argb((alpha * 0.94f).toInt(), 11, 14, 22)
+        ovRing.color = android.graphics.Color.argb((alpha * 0.92f).toInt(), 244, 183, 64)
+        ovSub.color = android.graphics.Color.argb(alpha, 244, 183, 64)
+        ovTitle.color = android.graphics.Color.argb(alpha, 255, 255, 255)
+
+        canvas.save()
+        canvas.drawRoundRect(callRect, 18f, 18f, ovBg)
+        canvas.drawRoundRect(callRect, 18f, 18f, ovRing)
+
+        // Pulsing emerald status beacon beside the eyebrow
+        val pulse = (0.5f + 0.5f * kotlin.math.sin(elapsedMs / 180.0)).toFloat()
+        val eyebrowW = ovSub.measureText(eyebrow)
+        val dotX = cxp - eyebrowW / 2f - 8f
+        val dotY = top + padV + subH * 0.42f
+        welcomeDotPaint.color = android.graphics.Color.argb(((0.22f + 0.25f * pulse) * alpha).toInt(), 110, 231, 85)
+        canvas.drawCircle(dotX, dotY, 5.2f + 2.2f * pulse, welcomeDotPaint)
+        welcomeDotPaint.color = android.graphics.Color.argb(alpha, 110, 231, 85)
+        canvas.drawCircle(dotX, dotY, 3.1f, welcomeDotPaint)
+
+        canvas.drawText(eyebrow, cxp + 5f, top + padV - ovSub.fontMetrics.ascent, ovSub)
+        canvas.drawText(title, cxp, top + padV + subH + 4f - fmName.ascent, ovTitle)
+
+        // Animated Royal Gold horizon sweep gliding across the lower track of the card
+        val trackMargin = 16f
+        val trackLeft = callRect.left + trackMargin
+        val trackRight = callRect.right - trackMargin
+        val trackW = (trackRight - trackLeft).coerceAtLeast(24f)
+        val trackBottom = callRect.bottom - 5.5f
+        val trackTop = trackBottom - 2.6f
+        welcomeSweepPaint.color = android.graphics.Color.argb((alpha * 0.22f).toInt(), 244, 183, 64)
+        welcomeTrackRect.set(trackLeft, trackTop, trackRight, trackBottom)
+        canvas.drawRoundRect(welcomeTrackRect, 2f, 2f, welcomeSweepPaint)
+
+        val segW = trackW * 0.38f
+        val sweepCycle = ((progress * 1.65f) % 1f)
+        val segLeft = (trackLeft - segW * 0.3f + (trackW + segW * 0.6f) * sweepCycle).coerceIn(trackLeft, trackRight)
+        val segRight = (segLeft + segW).coerceIn(trackLeft, trackRight)
+        if (segRight > segLeft + 2f) {
+            welcomeSweepPaint.color = android.graphics.Color.argb(alpha, 244, 183, 64)
+            welcomeTrackRect.set(segLeft, trackTop, segRight, trackBottom)
+            canvas.drawRoundRect(welcomeTrackRect, 2f, 2f, welcomeSweepPaint)
+        }
+        canvas.restore()
     }
     private val callRect = android.graphics.RectF()
+    private val welcomeTrackRect = android.graphics.RectF()
     @Volatile private var callOverlaySinceMs = 0L
 
     private fun ellipsizeOverlay(s: String, max: Int) = if (s.length > max) s.take(max - 1) + "…" else s
