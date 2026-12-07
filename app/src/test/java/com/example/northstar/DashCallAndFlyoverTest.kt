@@ -372,4 +372,62 @@ class DashCallAndFlyoverTest {
             ),
         )
     }
+
+    @Test
+    fun tileSources_buildGoogleTrafficTomTomNightAndOlaMapsUrlsCorrectly() {
+        val gPlain = com.example.northstar.dash.map.TileSource.GOOGLE.url(15, 23444, 15226, liveTraffic = false)
+        assertTrue(gPlain.contains("lyrs=m&"))
+        assertFalse(gPlain.contains("traffic"))
+
+        val gTraffic = com.example.northstar.dash.map.TileSource.GOOGLE.url(15, 23444, 15226, liveTraffic = true)
+        assertTrue(gTraffic.contains("lyrs=m,traffic&"))
+
+        val ttNight = com.example.northstar.dash.map.TileSource.TOMTOM_NIGHT.url(16, 46888, 30452, apiKey = "tt_test_key")
+        assertTrue(ttNight.contains("/map/1/tile/basic/night/16/46888/30452.png"))
+        assertTrue(ttNight.contains("view=IN"))
+        assertTrue(ttNight.contains("key=tt_test_key"))
+
+        val ttFlow = com.example.northstar.dash.map.TileSource.tomtomTrafficFlowUrl(16, 46888, 30452, "tt_test_key")
+        assertTrue(ttFlow.contains("/traffic/map/4/tile/flow/relative0-dark/16/46888/30452.png"))
+
+        // At XYZ z=1, 2x2 block (0,0) covers the whole 512x512 world centred at (0,0) with MapLibre zoom z-1 = 0
+        val olaBlock = com.example.northstar.dash.map.TileSource.OLA_MAPS.blockUrl(1, 0, 0, "ola_test_key")!!
+        assertEquals(
+            "https://api.olamaps.io/tiles/v1/styles/default-dark-standard/static/0.000000,0.000000,0/512x512.png?api_key=ola_test_key",
+            olaBlock,
+        )
+    }
+
+    @Test
+    fun olaRouter_parsesTrafficRoutesAndDetectsIndianFlyovers() {
+        // Simple 2-point polyline (_p~iF~ps|U_ulLnnqC = (38.5, -120.2) -> (40.7, -120.95))
+        val r = com.example.northstar.dash.nav.OlaRouter.buildRouteFromParsed(
+            encodedPolyline = "_p~iF~ps|U_ulLnnqC",
+            totalDistMeters = 4200.0,
+            totalDurationSec = 540.0,
+            summary = "Outer Ring Road",
+            steps = listOf(
+                com.example.northstar.dash.nav.OlaRouter.RawStep(
+                    instruction = "Take the <b>Silk Board Flyover</b>",
+                    maneuver = "keep-right",
+                    location = GeoPoint(38.5, -120.2),
+                ),
+                com.example.northstar.dash.nav.OlaRouter.RawStep(
+                    instruction = "Turn left onto Hosur Road",
+                    maneuver = "turn-left",
+                    location = GeoPoint(40.7, -120.95),
+                ),
+            ),
+        )!!
+
+        assertEquals(4200.0, r.totalMeters, 0.1)
+        assertEquals(540.0, r.totalSeconds, 0.1)
+        assertEquals("Outer Ring Road", r.summary)
+        assertTrue(r.maneuvers.any { it.flyover && it.instruction == "Take the flyover" })
+        assertTrue(r.maneuvers.any { it.type == ManeuverType.TURN_LEFT })
+        assertEquals(
+            ManeuverType.ROUNDABOUT,
+            com.example.northstar.dash.nav.OlaRouter.mapManeuver("roundabout-left", "At the roundabout"),
+        )
+    }
 }

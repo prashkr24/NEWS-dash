@@ -1380,6 +1380,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             // Include the incoming-call caller + source so cellular & WhatsApp calls redraw immediately.
             val activeCall = com.example.northstar.media.CallInfoProvider.incomingCall.value?.takeIf { it.incoming }
             append(activeCall?.caller ?: ""); append(activeCall?.source ?: "")
+            append("|TS=").append(tiles.source.id)
+                .append(if (tiles.liveTrafficEnabled) "1" else "0")
+                .append("#").append(tiles.tileVersion)
             if (isWelcomeAnimActive(nowTickMs)) {
                 append("W").append((nowTickMs - welcomeAnimStartMs) / 80L)
             }

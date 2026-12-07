@@ -28,13 +28,32 @@ import com.example.northstar.ui.theme.*
 fun RoutingEngineSection() {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(RoutePrefs.engine(context)) }
-    var showKeyDialog by remember { mutableStateOf(false) }
+    var olaKey by remember { mutableStateOf(com.example.northstar.data.MapPrefs.olaKey(context) ?: "") }
+    var keyDialogEngine by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(context) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            selected = RoutePrefs.engine(context)
+            olaKey = com.example.northstar.data.MapPrefs.olaKey(context) ?: ""
+        }
+        RoutePrefs.raw(context).registerOnSharedPreferenceChangeListener(l)
+        com.example.northstar.data.MapPrefs.raw(context).registerOnSharedPreferenceChangeListener(l)
+        onDispose {
+            RoutePrefs.raw(context).unregisterOnSharedPreferenceChangeListener(l)
+            com.example.northstar.data.MapPrefs.raw(context).unregisterOnSharedPreferenceChangeListener(l)
+        }
+    }
 
     data class EngineOpt(val id: String, val title: String, val sub: String)
     val options = listOf(
         EngineOpt(
-            RoutePrefs.ENGINE_TOMTOM, "TomTom · Beta",
-            "Live-traffic ETAs & real alternatives · free key (2,500/day)",
+            RoutePrefs.ENGINE_TOMTOM, "TomTom · Live Traffic",
+            "Motorcycle traffic-aware ETAs & alternatives · free key (2,500/day)",
+        ),
+        EngineOpt(
+            RoutePrefs.ENGINE_OLA, "Ola Maps · India Traffic",
+            if (olaKey.isBlank()) "India-first traffic routing · tap to add free Ola Maps key"
+            else "India-first traffic routing · 500k free calls/month",
         ),
         EngineOpt(
             RoutePrefs.ENGINE_OSRM, "OSRM",
@@ -62,6 +81,9 @@ fun RoutingEngineSection() {
                     .clickable {
                         selected = opt.id
                         RoutePrefs.setEngine(context, opt.id)
+                        if (opt.id == RoutePrefs.ENGINE_OLA && com.example.northstar.data.MapPrefs.olaKey(context) == null) {
+                            keyDialogEngine = RoutePrefs.ENGINE_OLA
+                        }
                     }
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
@@ -83,22 +105,46 @@ fun RoutingEngineSection() {
                 color = BravaBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { showKeyDialog = true }
+                    .clickable { keyDialogEngine = RoutePrefs.ENGINE_TOMTOM }
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            )
+        } else if (selected == RoutePrefs.ENGINE_OLA) {
+            Text(
+                if (olaKey.isBlank()) "Add Ola Maps API key (required for Ola routing)"
+                else "Change Ola Maps API key (shared with Dash map)",
+                color = BravaBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { keyDialogEngine = RoutePrefs.ENGINE_OLA }
                     .padding(horizontal = 6.dp, vertical = 6.dp),
             )
         }
     }
 
-    if (showKeyDialog) {
-        var draft by remember { mutableStateOf(RoutePrefs.tomtomKey(context) ?: "") }
+    keyDialogEngine?.let { eng ->
+        val isOla = eng == RoutePrefs.ENGINE_OLA
+        var draft by remember(eng) {
+            mutableStateOf(
+                if (isOla) (com.example.northstar.data.MapPrefs.olaKey(context) ?: "")
+                else (RoutePrefs.tomtomKey(context) ?: "")
+            )
+        }
         AlertDialog(
-            onDismissRequest = { showKeyDialog = false },
+            onDismissRequest = { keyDialogEngine = null },
             containerColor = Surf1,
-            title = { Text("TomTom API key", color = TextHi, fontSize = 16.sp, fontFamily = GeistFamily) },
+            title = {
+                Text(
+                    if (isOla) "Ola Maps API key" else "TomTom API key",
+                    color = TextHi, fontSize = 16.sp, fontFamily = GeistFamily,
+                )
+            },
             text = {
                 Column {
                     Text(
-                        "Free key from developer.tomtom.com (no card). Stays on this phone.",
+                        if (isOla)
+                            "Free key from maps.olakrutrim.com (500,000 calls/month). Shared with Ola Maps on the Dash."
+                        else
+                            "Free key from developer.tomtom.com (no card). Stays on this phone.",
                         color = TextMid, fontSize = 12.5.sp,
                     )
                     Spacer(Modifier.height(10.dp))
@@ -110,12 +156,17 @@ fun RoutingEngineSection() {
             },
             confirmButton = {
                 TextButton(onClick = {
-                    RoutePrefs.setTomtomKey(context, draft)
-                    showKeyDialog = false
+                    if (isOla) {
+                        com.example.northstar.data.MapPrefs.setOlaKey(context, draft)
+                        olaKey = draft.trim()
+                    } else {
+                        RoutePrefs.setTomtomKey(context, draft)
+                    }
+                    keyDialogEngine = null
                 }) { Text("Save", color = BravaBright) }
             },
             dismissButton = {
-                TextButton(onClick = { showKeyDialog = false }) { Text("Cancel", color = TextLo) }
+                TextButton(onClick = { keyDialogEngine = null }) { Text("Cancel", color = TextLo) }
             },
         )
     }

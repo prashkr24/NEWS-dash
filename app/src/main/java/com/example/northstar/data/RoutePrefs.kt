@@ -6,6 +6,7 @@ import android.content.Context
 object RoutePrefs {
     const val ENGINE_OSRM = "osrm"
     const val ENGINE_TOMTOM = "tomtom"
+    const val ENGINE_OLA = "ola"
 
     private const val PREFS = "route_prefs"
     private const val KEY_ENGINE = "routing_engine"
@@ -17,6 +18,9 @@ object RoutePrefs {
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Raw handle for change listeners (TileProvider self-wires through this). */
+    fun raw(context: Context) = prefs(context)
 
     fun engine(context: Context): String =
         prefs(context).getString(KEY_ENGINE, ENGINE_TOMTOM) ?: ENGINE_TOMTOM

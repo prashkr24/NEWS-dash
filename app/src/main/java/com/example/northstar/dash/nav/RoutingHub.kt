@@ -21,10 +21,32 @@ data class RoutingOutcome(
 object RoutingHub {
     private const val TAG = "RoutingHub"
     const val ENGINE_LABEL_TOMTOM = "TomTom"
+    const val ENGINE_LABEL_OLA = "Ola Maps"
     const val ENGINE_LABEL_OSRM = "OSRM"
 
     suspend fun routesDetailed(context: Context, from: GeoPoint, to: GeoPoint): RoutingOutcome {
-        if (RoutePrefs.engine(context) == RoutePrefs.ENGINE_TOMTOM) {
+        val engine = RoutePrefs.engine(context)
+        if (engine == RoutePrefs.ENGINE_OLA) {
+            val olaKey = com.example.northstar.data.MapPrefs.olaKey(context)
+            if (olaKey != null) {
+                val r = OlaRouter.routes(from, to, olaKey)
+                if (r.isNotEmpty()) {
+                    return RoutingOutcome(FlyoverRouteEnricher.enrichRoutes(context, r), ENGINE_LABEL_OLA)
+                }
+                val code = OlaRouter.lastFailureCode
+                val notice = when (code) {
+                    401, 403 -> "Ola Maps key rejected — fell back to TomTom/OSRM"
+                    429      -> "Ola Maps quota reached — fell back to TomTom/OSRM"
+                    -1       -> "Ola Maps unreachable — fell back to TomTom/OSRM"
+                    else     -> "Ola Maps failed (HTTP $code) — fell back to TomTom/OSRM"
+                }
+                Log.w(TAG, notice)
+                return fallbackFromOla(context, from, to, notice)
+            } else {
+                return fallbackFromOla(context, from, to, "Add your Ola Maps API key in Settings → Dash map")
+            }
+        }
+        if (engine == RoutePrefs.ENGINE_TOMTOM) {
             val key = RoutePrefs.tomtomKey(context)
             if (key != null) {
                 val r = TomTomRouter.routes(from, to, key)
@@ -44,6 +66,20 @@ object RoutingHub {
         }
         val osrm = FlyoverRouteEnricher.enrichRoutes(context, Router.routes(from, to))
         return RoutingOutcome(osrm, ENGINE_LABEL_OSRM)
+    }
+
+    private suspend fun fallbackFromOla(
+        context: Context, from: GeoPoint, to: GeoPoint, notice: String,
+    ): RoutingOutcome {
+        val ttKey = RoutePrefs.tomtomKey(context)
+        if (ttKey != null) {
+            val tt = TomTomRouter.routes(from, to, ttKey)
+            if (tt.isNotEmpty()) {
+                return RoutingOutcome(FlyoverRouteEnricher.enrichRoutes(context, tt), ENGINE_LABEL_TOMTOM, notice)
+            }
+        }
+        val osrm = FlyoverRouteEnricher.enrichRoutes(context, Router.routes(from, to))
+        return RoutingOutcome(osrm, ENGINE_LABEL_OSRM, notice)
     }
 
     suspend fun routes(context: Context, from: GeoPoint, to: GeoPoint): List<Route> =

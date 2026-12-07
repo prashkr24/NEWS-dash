@@ -28,13 +28,44 @@ import com.example.northstar.ui.theme.*
 fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(MapPrefs.tileSource(context)) }
+    var liveTraffic by remember { mutableStateOf(MapPrefs.liveTraffic(context)) }
+    var showOlaKeyDialog by remember { mutableStateOf(false) }
+
+    DisposableEffect(context) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            selected = MapPrefs.tileSource(context)
+            liveTraffic = MapPrefs.liveTraffic(context)
+        }
+        MapPrefs.raw(context).registerOnSharedPreferenceChangeListener(l)
+        onDispose { MapPrefs.raw(context).unregisterOnSharedPreferenceChangeListener(l) }
+    }
 
     Column(modifier) {
-        Text(
-            "DASH MAP",
-            color = TextLo, fontSize = 10.sp, fontWeight = FontWeight.Bold,
-            fontFamily = GeistMonoFamily, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 2.dp, bottom = 6.dp),
+        ) {
+            Text(
+                "DASH MAP",
+                color = TextLo, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                fontFamily = GeistMonoFamily, modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = if (liveTraffic) "● LIVE TRAFFIC ON" else "○ LIVE TRAFFIC OFF",
+                color = if (liveTraffic) Gold else TextLo,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = GeistMonoFamily,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        val next = !liveTraffic
+                        liveTraffic = next
+                        MapPrefs.setLiveTraffic(context, next)
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -47,12 +78,13 @@ fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
             TileSource.entries.filter { it != TileSource.MAPPLS }.forEach { src ->
                 val active = src == selected
                 Text(
-                    text = src.displayName,
+                    text = src.shortLabel,
                     color = if (active) Bg0 else TextMid,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                     fontFamily = GeistFamily,
                     textAlign = TextAlign.Center,
+                    maxLines = 1,
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(9.dp))
@@ -60,10 +92,49 @@ fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
                         .clickable {
                             selected = src
                             MapPrefs.setTileSource(context, src)
+                            if (src == TileSource.OLA_MAPS && MapPrefs.olaKey(context) == null) {
+                                showOlaKeyDialog = true
+                            }
                         }
                         .padding(vertical = 10.dp),
                 )
             }
         }
+    }
+
+    if (showOlaKeyDialog) {
+        var draft by remember { mutableStateOf(MapPrefs.olaKey(context) ?: "") }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showOlaKeyDialog = false },
+            containerColor = Surf1,
+            title = { Text("Ola Maps API key", color = TextHi, fontSize = 16.sp, fontFamily = GeistFamily) },
+            text = {
+                Column {
+                    Text(
+                        "Get a free API key (500,000 calls/month) at maps.olakrutrim.com → Console → Project → API Key, then paste it here.",
+                        color = TextMid, fontSize = 12.5.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    androidx.compose.material3.OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        singleLine = true,
+                        placeholder = { Text("Paste Ola Maps API key", color = TextLo) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    MapPrefs.setOlaKey(context, draft)
+                    showOlaKeyDialog = false
+                }) { Text("Save", color = Gold) }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { showOlaKeyDialog = false }) {
+                    Text("Cancel", color = TextLo)
+                }
+            },
+        )
     }
 }

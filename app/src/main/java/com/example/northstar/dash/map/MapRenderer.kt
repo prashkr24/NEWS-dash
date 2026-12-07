@@ -59,6 +59,7 @@ class MapRenderer(private val tiles: TileProvider) {
     )
 
     private val bgColor     = Color.rgb(229, 227, 223) // Google Maps land colour, behind missing tiles
+    private val darkBgColor = Color.rgb(16, 22, 32)    // Night slate behind missing TomTom/Ola dark tiles
     private val routeBlue   = Color.rgb(46, 124, 246)  // Vivid navigation blue (#2E7CF6)
     private val routeBorder = Color.rgb(23, 78, 166)   // Deep cobalt casing (#174EA6) — pops off white roads in sunlight
     private val arrowBlue   = Color.rgb(26, 115, 232)  // Crisp rider chevron blue (#1A73E8)
@@ -79,6 +80,29 @@ class MapRenderer(private val tiles: TileProvider) {
             )
         )
         sat.postConcat(contrast)
+        colorFilter = ColorMatrixColorFilter(sat)
+    }
+
+    private val darkTilePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        // Tuned for native night tiles (TomTom Night / Ola Dark) on the matte Tripper TFT:
+        // lifts shadow detail slightly so minor dark-slate streets never crush into pure black in sunlight.
+        val sat = ColorMatrix().apply { setSaturation(1.22f) }
+        val c = 1.10f
+        val lift = 5f
+        val contrast = ColorMatrix(
+            floatArrayOf(
+                c, 0f, 0f, 0f, lift,
+                0f, c, 0f, 0f, lift,
+                0f, 0f, c, 0f, lift,
+                0f, 0f, 0f, 1f, 0f,
+            )
+        )
+        sat.postConcat(contrast)
+        colorFilter = ColorMatrixColorFilter(sat)
+    }
+
+    private val trafficOverlayPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        val sat = ColorMatrix().apply { setSaturation(1.30f) }
         colorFilter = ColorMatrixColorFilter(sat)
     }
 
@@ -200,7 +224,8 @@ class MapRenderer(private val tiles: TileProvider) {
     fun draw(canvas: Canvas, f: Frame, skipBaseMap: Boolean = false) {
         val w = canvas.width
         val h = canvas.height
-        if (!skipBaseMap) canvas.drawColor(bgColor)
+        val isDark = tiles.source.isDarkTheme
+        if (!skipBaseMap) canvas.drawColor(if (isDark) darkBgColor else bgColor)
 
         val rotate = f.headingUp
         val tilt = rotate && f.tilt3d
@@ -248,7 +273,7 @@ class MapRenderer(private val tiles: TileProvider) {
             canvas.concat(worldMatrix)
         }
 
-        // ── Tiles + Road route polyline (world space) ──
+        // ── Tiles + Live Traffic Overlay + Road route polyline (world space) ──
         if (!skipBaseMap) {
             val pad = if (tilt) (maxOf(w, h) * 1.55).toInt() else if (rotate) (maxOf(w, h) * 0.45).toInt() else 0
             val txMin = Math.floorDiv((left - pad).toInt(), ts)
@@ -261,8 +286,17 @@ class MapRenderer(private val tiles: TileProvider) {
                 tmpRect.set(dstL, dstT, dstL + ts, dstT + ts)
                 drawTileBestEffort(canvas, f.zoom, tx, ty, tmpRect)
             }
+            if (tiles.shouldDrawTrafficOverlay()) {
+                for (tx in txMin..txMax) for (ty in tyMin..tyMax) {
+                    val dstL = (tx * ts - left).toFloat()
+                    val dstT = (ty * ts - top).toFloat()
+                    tmpRect.set(dstL, dstT, dstL + ts, dstT + ts)
+                    drawTrafficTileBestEffort(canvas, f.zoom, tx, ty, tmpRect)
+                }
+            }
 
             if (f.route.size >= 2) {
+                passedCasing.color = if (isDark) Color.argb(175, 10, 15, 24) else Color.argb(150, 255, 255, 255)
                 val splitPt = f.routeSplitPoint
                 val splitIdx = f.routeSplitIndex.coerceIn(0, f.route.size - 2)
                 if (splitPt != null) {
@@ -480,10 +514,11 @@ class MapRenderer(private val tiles: TileProvider) {
         }
 
         // ── Provider attribution (bottom-right, inset inside the circular bezel) ──
-        canvas.drawText(tiles.source.attribution, w - 16f, h - 7f, attributionPaint)
+        canvas.drawText(tiles.activeAttribution(), w - 16f, h - 7f, attributionPaint)
 
-        // ── Standby when nothing to show (dark text on the light map bg) ──
+        // ── Standby when nothing to show (readable text on both dark and light map bg) ──
         if (f.riderLat == null && f.destLat == null) {
+            standbyPaint.color = if (isDark) Color.rgb(210, 220, 235) else Color.rgb(60, 64, 67)
             val msg = "WAYDASH · waiting for GPS"
             standbyPaint.getTextBounds(msg, 0, msg.length, textBounds)
             canvas.drawText(msg, (w - textBounds.width()) / 2f, h / 2f, standbyPaint)
@@ -760,7 +795,8 @@ class MapRenderer(private val tiles: TileProvider) {
      * 3. else scale DOWN the four cached higher-zoom children into quadrants (zoom-OUT case).
      */
     private fun drawTileBestEffort(canvas: Canvas, z: Int, tx: Int, ty: Int, dst: RectF) {
-        tiles.get(z, tx, ty)?.let { canvas.drawBitmap(it, null, dst, tilePaint); return }
+        val paint = if (tiles.source.isDarkTheme) darkTilePaint else tilePaint
+        tiles.get(z, tx, ty)?.let { canvas.drawBitmap(it, null, dst, paint); return }
 
         var up = 1
         while (up <= 4 && z - up >= 0) {
@@ -773,7 +809,7 @@ class MapRenderer(private val tiles: TileProvider) {
                 val sxOff = (tx and (cells - 1)) * sub
                 val syOff = (ty and (cells - 1)) * sub
                 tileSrc.set(sxOff, syOff, sxOff + sub, syOff + sub)
-                canvas.drawBitmap(anc, tileSrc, dst, tilePaint)
+                canvas.drawBitmap(anc, tileSrc, dst, paint)
                 return
             }
             up++
@@ -787,8 +823,32 @@ class MapRenderer(private val tiles: TileProvider) {
                 dst.left + qx * halfW, dst.top + qy * halfH,
                 dst.left + qx * halfW + halfW, dst.top + qy * halfH + halfH,
             )
-            canvas.drawBitmap(child, null, childDst, tilePaint)
+            canvas.drawBitmap(child, null, childDst, paint)
         }
         // Deep miss across all levels → the land-colour bg shows through (rare).
+    }
+
+    /** Draws TomTom's transparent live-traffic flow tile, substituting cached ancestor zoom while loading. */
+    private fun drawTrafficTileBestEffort(canvas: Canvas, z: Int, tx: Int, ty: Int, dst: RectF) {
+        tiles.getTrafficOverlay(z, tx, ty)?.let {
+            canvas.drawBitmap(it, null, dst, trafficOverlayPaint)
+            return
+        }
+        var up = 1
+        while (up <= 3 && z - up >= 0) {
+            val anc = tiles.getCachedTrafficOverlay(z - up, tx shr up, ty shr up)
+            if (anc != null) {
+                val cells = 1 shl up
+                val sub = anc.width / cells
+                if (sub > 0) {
+                    val sxOff = (tx and (cells - 1)) * sub
+                    val syOff = (ty and (cells - 1)) * sub
+                    tileSrc.set(sxOff, syOff, sxOff + sub, syOff + sub)
+                    canvas.drawBitmap(anc, tileSrc, dst, trafficOverlayPaint)
+                    return
+                }
+            }
+            up++
+        }
     }
 }

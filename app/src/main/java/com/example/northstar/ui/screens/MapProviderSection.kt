@@ -34,8 +34,25 @@ import com.example.northstar.ui.theme.*
 fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(MapPrefs.tileSource(context)) }
-    var mapplsKey by remember { mutableStateOf(MapPrefs.mapplsKey(context) ?: "") }
-    var showKeyDialog by remember { mutableStateOf(false) }
+    var liveTraffic by remember { mutableStateOf(MapPrefs.liveTraffic(context)) }
+    var olaKey by remember { mutableStateOf(MapPrefs.olaKey(context) ?: "") }
+    var tomtomKey by remember { mutableStateOf(com.example.northstar.data.RoutePrefs.tomtomKey(context) ?: "") }
+    var keyDialogTarget by remember { mutableStateOf<TileSource?>(null) }
+
+    DisposableEffect(context) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            selected = MapPrefs.tileSource(context)
+            liveTraffic = MapPrefs.liveTraffic(context)
+            olaKey = MapPrefs.olaKey(context) ?: ""
+            tomtomKey = com.example.northstar.data.RoutePrefs.tomtomKey(context) ?: ""
+        }
+        MapPrefs.raw(context).registerOnSharedPreferenceChangeListener(l)
+        com.example.northstar.data.RoutePrefs.raw(context).registerOnSharedPreferenceChangeListener(l)
+        onDispose {
+            MapPrefs.raw(context).unregisterOnSharedPreferenceChangeListener(l)
+            com.example.northstar.data.RoutePrefs.raw(context).unregisterOnSharedPreferenceChangeListener(l)
+        }
+    }
 
     Column(
         Modifier
@@ -45,6 +62,41 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
             .border(1.dp, Line, RoundedCornerShape(14.dp))
             .padding(12.dp)
     ) {
+        // Real-time traffic switch (applies to Google, TomTom Night, and Ola Maps)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Surf2)
+                .border(1.dp, Line, RoundedCornerShape(10.dp))
+                .clickable {
+                    val next = !liveTraffic
+                    liveTraffic = next
+                    MapPrefs.setLiveTraffic(context, next)
+                }
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+        ) {
+            Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                    "Live Traffic on Dash",
+                    color = TextHi, fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold, fontFamily = GeistFamily,
+                )
+                Text(
+                    if (liveTraffic) "On · real-time congestion lines refresh every 2 min"
+                    else "Off · road map only (lowest mobile data usage)",
+                    color = TextLo, fontSize = 11.5.sp, modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            com.example.northstar.ui.components.NorthstarToggle(liveTraffic) { next ->
+                liveTraffic = next
+                MapPrefs.setLiveTraffic(context, next)
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
         TileSource.entries.filter { it != TileSource.MAPPLS }.forEach { src ->
             val active = src == selected
             Row(
@@ -57,8 +109,8 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
                     .clickable {
                         selected = src
                         MapPrefs.setTileSource(context, src)
-                        if (src.requiresApiKey && MapPrefs.mapplsKey(context) == null) {
-                            showKeyDialog = true // ask for the key right away
+                        if (src.requiresApiKey && MapPrefs.apiKeyFor(context, src) == null) {
+                            keyDialogTarget = src
                         } else {
                             onSourceChanged(MapPrefs.effectiveTileSource(context))
                         }
@@ -70,10 +122,16 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
                         fontWeight = FontWeight.SemiBold, fontFamily = GeistFamily)
                     Text(
                         when (src) {
-                            TileSource.GOOGLE -> "Best POI detail · no key needed"
-                            TileSource.MAPPLS -> if (mapplsKey.isBlank())
-                                "Indian road data · Beta · tap to add REST key"
-                            else "Indian road data · Beta · daily free limit applies"
+                            TileSource.GOOGLE ->
+                                "Best India POI & live traffic detail · no key needed"
+                            TileSource.TOMTOM_NIGHT ->
+                                "Native dark map + live traffic flow · 50k free tiles/day"
+                            TileSource.OLA_MAPS -> if (olaKey.isBlank())
+                                "India-first dark map + live traffic · tap to add free Ola key"
+                            else
+                                "India-first dark map + live traffic · 500k free/month"
+                            TileSource.MAPPLS ->
+                                "Indian road data · Beta"
                             TileSource.MAPLIBRE_3D ->
                                 "Raised 3D buildings · Experimental · OSM data, no key"
                         },
@@ -86,49 +144,76 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
             Spacer(Modifier.height(8.dp))
         }
 
-        if (selected == TileSource.MAPPLS) {
+        if (selected == TileSource.OLA_MAPS) {
             Text(
-                if (mapplsKey.isBlank()) "No key yet — falling back to Google until one is added."
-                else "Change REST key",
+                if (olaKey.isBlank()) "No Ola Maps key yet — showing Google Maps until you add one (tap here)."
+                else "Change Ola Maps API key",
                 color = Gold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { showKeyDialog = true }
+                    .clickable { keyDialogTarget = TileSource.OLA_MAPS }
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            )
+        } else if (selected == TileSource.TOMTOM_NIGHT) {
+            Text(
+                if (tomtomKey.isBlank()) "Add TomTom API key"
+                else "Change TomTom API key (shared with Routing)",
+                color = Gold, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { keyDialogTarget = TileSource.TOMTOM_NIGHT }
                     .padding(horizontal = 6.dp, vertical = 6.dp),
             )
         }
     }
 
-    if (showKeyDialog) {
-        var draft by remember { mutableStateOf(mapplsKey) }
+    keyDialogTarget?.let { target ->
+        val isOla = target == TileSource.OLA_MAPS
+        var draft by remember(target) {
+            mutableStateOf(if (isOla) olaKey else tomtomKey)
+        }
         AlertDialog(
-            onDismissRequest = { showKeyDialog = false },
+            onDismissRequest = { keyDialogTarget = null },
             containerColor = Surf1,
-            title = { Text("Mappls REST key", color = TextHi, fontSize = 16.sp, fontFamily = GeistFamily) },
+            title = {
+                Text(
+                    if (isOla) "Ola Maps API key" else "TomTom API key",
+                    color = TextHi, fontSize = 16.sp, fontFamily = GeistFamily,
+                )
+            },
             text = {
                 Column {
                     Text(
-                        "Create a free key at apis.mappls.com (sign up → dashboard → REST API key), then paste it here. The key stays on this phone.",
+                        if (isOla)
+                            "Create a free key (500,000 calls/month) at maps.olakrutrim.com → Console → Project → API Key, then paste it here. Also unlocks Ola Maps routing."
+                        else
+                            "Free key from developer.tomtom.com (50,000 tiles/day + 2,500 routes/day, no card). Stays on this phone.",
                         color = TextMid, fontSize = 12.5.sp,
                     )
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = draft, onValueChange = { draft = it },
-                        singleLine = true, placeholder = { Text("REST API key", color = TextLo) },
+                        singleLine = true,
+                        placeholder = { Text("Paste API key", color = TextLo) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    MapPrefs.setMapplsKey(context, draft)
-                    mapplsKey = draft.trim()
-                    showKeyDialog = false
+                    if (isOla) {
+                        MapPrefs.setOlaKey(context, draft)
+                        olaKey = draft.trim()
+                    } else {
+                        com.example.northstar.data.RoutePrefs.setTomtomKey(context, draft)
+                        tomtomKey = draft.trim()
+                    }
+                    keyDialogTarget = null
                     onSourceChanged(MapPrefs.effectiveTileSource(context))
                 }) { Text("Save", color = Gold) }
             },
             dismissButton = {
-                TextButton(onClick = { showKeyDialog = false }) { Text("Cancel", color = TextLo) }
+                TextButton(onClick = { keyDialogTarget = null }) { Text("Cancel", color = TextLo) }
             },
         )
     }
