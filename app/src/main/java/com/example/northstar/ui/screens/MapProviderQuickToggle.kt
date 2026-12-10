@@ -28,12 +28,14 @@ import com.example.northstar.ui.theme.*
 fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(MapPrefs.tileSource(context)) }
+    var themeMode by remember { mutableStateOf(MapPrefs.themeMode(context)) }
     var liveTraffic by remember { mutableStateOf(MapPrefs.liveTraffic(context)) }
     var showOlaKeyDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(context) {
         val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
             selected = MapPrefs.tileSource(context)
+            themeMode = MapPrefs.themeMode(context)
             liveTraffic = MapPrefs.liveTraffic(context)
         }
         MapPrefs.raw(context).registerOnSharedPreferenceChangeListener(l)
@@ -51,7 +53,28 @@ fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
                 fontFamily = GeistMonoFamily, modifier = Modifier.weight(1f),
             )
             Text(
-                text = if (liveTraffic) "● LIVE TRAFFIC ON" else "○ LIVE TRAFFIC OFF",
+                text = when (themeMode) {
+                    com.example.northstar.data.MapThemeMode.LIGHT -> "☀ LIGHT"
+                    com.example.northstar.data.MapThemeMode.DARK  -> "☾ DARK"
+                    com.example.northstar.data.MapThemeMode.AUTO  -> "◐ AUTO"
+                },
+                color = Gold,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = GeistMonoFamily,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        val modes = com.example.northstar.data.MapThemeMode.entries
+                        val next = modes[(modes.indexOf(themeMode) + 1) % modes.size]
+                        themeMode = next
+                        MapPrefs.setThemeMode(context, next)
+                    }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = if (liveTraffic) "● TRAFFIC ON" else "○ TRAFFIC OFF",
                 color = if (liveTraffic) Gold else TextLo,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -92,8 +115,14 @@ fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
                         .clickable {
                             selected = src
                             MapPrefs.setTileSource(context, src)
-                            if (src == TileSource.OLA_MAPS && MapPrefs.olaKey(context) == null) {
-                                showOlaKeyDialog = true
+                            if (src == TileSource.OLA_MAPS) {
+                                if (MapPrefs.olaKey(context) == null) {
+                                    showOlaKeyDialog = true
+                                } else {
+                                    com.example.northstar.data.RoutePrefs.setEngine(
+                                        context, com.example.northstar.data.RoutePrefs.ENGINE_OLA
+                                    )
+                                }
                             }
                         }
                         .padding(vertical = 10.dp),
@@ -127,6 +156,11 @@ fun MapProviderQuickToggle(modifier: Modifier = Modifier) {
             confirmButton = {
                 androidx.compose.material3.TextButton(onClick = {
                     MapPrefs.setOlaKey(context, draft)
+                    if (draft.trim().isNotBlank()) {
+                        com.example.northstar.data.RoutePrefs.setEngine(
+                            context, com.example.northstar.data.RoutePrefs.ENGINE_OLA
+                        )
+                    }
                     showOlaKeyDialog = false
                 }) { Text("Save", color = Gold) }
             },

@@ -416,6 +416,7 @@ fun DashScreen(vm: DashViewModel = viewModel(), onOpenSettings: () -> Unit = {})
                         riderLng = ui.riderLng,
                         dest = ui.destLatLng,
                         routePoints = ui.routePoints,
+                        routeTrafficSpans = ui.routeTrafficSpans,
                         hasLocationPermission = hasEssentialPermissions(),
                         modifier = Modifier.fillMaxSize(),
                     )

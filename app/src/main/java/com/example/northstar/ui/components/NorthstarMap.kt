@@ -17,7 +17,9 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.example.northstar.dash.nav.CongestionLevel
 import com.example.northstar.dash.nav.GeoPoint
+import com.example.northstar.dash.nav.TrafficSpan
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -58,6 +60,7 @@ fun NorthstarMap(
     fitRoute: Boolean = false,
     navMode: Boolean = false,
     riderBearing: Float = 0f,
+    routeTrafficSpans: List<TrafficSpan> = emptyList(),
 ) {
     val context = LocalContext.current
     remember { MapLibre.getInstance(context) }
@@ -137,8 +140,8 @@ fun NorthstarMap(
         }
     }
 
-    // Redraw route + markers whenever the data or mode changes.
-    LaunchedEffect(styleReady, routePoints.size, dest, riderLat, riderLng, riderBearing, navMode) {
+    // Redraw route + real-time traffic colors + markers whenever the data or mode changes.
+    LaunchedEffect(styleReady, routePoints, routeTrafficSpans, dest, riderLat, riderLng, riderBearing, navMode) {
         if (destroyed.get()) return@LaunchedEffect
         val lm = lineMgr ?: return@LaunchedEffect
         val sm = symbolMgr ?: return@LaunchedEffect
@@ -148,6 +151,20 @@ fun NorthstarMap(
                 LineOptions().withLatLngs(routePoints.map { LatLng(it.lat, it.lng) })
                     .withLineColor("#4285F4").withLineWidth(5.5f)
             )
+            val lastIdx = routePoints.lastIndex
+            for (span in routeTrafficSpans) {
+                val a = span.startIndex.coerceAtLeast(0)
+                val b = span.endIndex.coerceAtMost(lastIdx)
+                if (b <= a) continue
+                val hex = when (span.level) {
+                    CongestionLevel.MODERATE -> "#FFAB00"
+                    CongestionLevel.HEAVY    -> "#EA4335"
+                    CongestionLevel.SEVERE   -> "#B31412"
+                    CongestionLevel.NORMAL   -> continue
+                }
+                val segPts = routePoints.subList(a, b + 1).map { LatLng(it.lat, it.lng) }
+                lm.create(LineOptions().withLatLngs(segPts).withLineColor(hex).withLineWidth(6.0f))
+            }
         }
         dest?.let { sm.create(SymbolOptions().withLatLng(LatLng(it.first, it.second)).withIconImage(DEST_ICON).withIconSize(1.1f)) }
         if (navMode && riderLat != null && riderLng != null) {

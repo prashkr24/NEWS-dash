@@ -34,6 +34,7 @@ import com.example.northstar.ui.theme.*
 fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
     val context = LocalContext.current
     var selected by remember { mutableStateOf(MapPrefs.tileSource(context)) }
+    var themeMode by remember { mutableStateOf(MapPrefs.themeMode(context)) }
     var liveTraffic by remember { mutableStateOf(MapPrefs.liveTraffic(context)) }
     var olaKey by remember { mutableStateOf(MapPrefs.olaKey(context) ?: "") }
     var tomtomKey by remember { mutableStateOf(com.example.northstar.data.RoutePrefs.tomtomKey(context) ?: "") }
@@ -42,6 +43,7 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
     DisposableEffect(context) {
         val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
             selected = MapPrefs.tileSource(context)
+            themeMode = MapPrefs.themeMode(context)
             liveTraffic = MapPrefs.liveTraffic(context)
             olaKey = MapPrefs.olaKey(context) ?: ""
             tomtomKey = com.example.northstar.data.RoutePrefs.tomtomKey(context) ?: ""
@@ -62,7 +64,69 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
             .border(1.dp, Line, RoundedCornerShape(14.dp))
             .padding(12.dp)
     ) {
-        // Real-time traffic switch (applies to Google, TomTom Night, and Ola Maps)
+        // Light / Dark / Auto theme selector (applies across Ola Maps, TomTom, Google, and 3D)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Surf2)
+                .border(1.dp, Line, RoundedCornerShape(10.dp))
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+        ) {
+            Text(
+                "Map Theme",
+                color = TextHi, fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold, fontFamily = GeistFamily,
+            )
+            Text(
+                when (themeMode) {
+                    com.example.northstar.data.MapThemeMode.LIGHT ->
+                        "Light · high-contrast daytime roads on Dash"
+                    com.example.northstar.data.MapThemeMode.DARK ->
+                        "Dark · low-glare night map on Dash"
+                    com.example.northstar.data.MapThemeMode.AUTO ->
+                        "Auto · Light 6:00 AM – 6:30 PM, Dark at night"
+                },
+                color = TextLo, fontSize = 11.5.sp, modifier = Modifier.padding(top = 2.dp, bottom = 9.dp),
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Surf1)
+                    .border(1.dp, Line, RoundedCornerShape(9.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                com.example.northstar.data.MapThemeMode.entries.forEach { mode ->
+                    val active = mode == themeMode
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (active) Gold else Surf1)
+                            .clickable {
+                                themeMode = mode
+                                MapPrefs.setThemeMode(context, mode)
+                            }
+                            .padding(vertical = 8.dp),
+                    ) {
+                        Text(
+                            mode.label,
+                            color = if (active) Bg0 else TextMid,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            fontFamily = GeistFamily,
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Real-time traffic switch (applies to Google, TomTom, and Ola Maps)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -112,6 +176,11 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
                         if (src.requiresApiKey && MapPrefs.apiKeyFor(context, src) == null) {
                             keyDialogTarget = src
                         } else {
+                            if (src == TileSource.OLA_MAPS) {
+                                com.example.northstar.data.RoutePrefs.setEngine(
+                                    context, com.example.northstar.data.RoutePrefs.ENGINE_OLA
+                                )
+                            }
                             onSourceChanged(MapPrefs.effectiveTileSource(context))
                         }
                     }
@@ -125,11 +194,11 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
                             TileSource.GOOGLE ->
                                 "Best India POI & live traffic detail · no key needed"
                             TileSource.TOMTOM_NIGHT ->
-                                "Native dark map + live traffic flow · 50k free tiles/day"
+                                "Light & dark maps + live traffic flow · 50k free tiles/day"
                             TileSource.OLA_MAPS -> if (olaKey.isBlank())
-                                "India-first dark map + live traffic · tap to add free Ola key"
+                                "India-first light & dark maps + Ola route traffic · tap to add key"
                             else
-                                "India-first dark map + live traffic · 500k free/month"
+                                "India-first light & dark maps + Ola route traffic · 500k free/month"
                             TileSource.MAPPLS ->
                                 "Indian road data · Beta"
                             TileSource.MAPLIBRE_3D ->
@@ -204,6 +273,11 @@ fun MapProviderSection(onSourceChanged: (TileSource) -> Unit = {}) {
                     if (isOla) {
                         MapPrefs.setOlaKey(context, draft)
                         olaKey = draft.trim()
+                        if (olaKey.isNotBlank()) {
+                            com.example.northstar.data.RoutePrefs.setEngine(
+                                context, com.example.northstar.data.RoutePrefs.ENGINE_OLA
+                            )
+                        }
                     } else {
                         com.example.northstar.data.RoutePrefs.setTomtomKey(context, draft)
                         tomtomKey = draft.trim()

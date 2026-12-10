@@ -61,18 +61,23 @@ class TileProvider(
         private set
     @Volatile var liveTrafficEnabled: Boolean = MapPrefs.liveTraffic(context)
         private set
+    @Volatile var darkModeActive: Boolean = MapPrefs.isDarkActive(context)
+        private set
+    @Volatile private var lastAutoThemeCheckMs = System.currentTimeMillis()
     @Volatile private var apiKey: String? = MapPrefs.apiKeyFor(context, initialSource)
     @Volatile private var tomtomTrafficKey: String? = com.example.northstar.data.RoutePrefs.tomtomKey(context)
-    @Volatile private var diskDir: File = dirFor(initialSource, liveTrafficEnabled)
-    private val trafficOverlayDir: File = File(context.cacheDir, TileSource.TOMTOM_TRAFFIC_NAMESPACE).apply { mkdirs() }
+    @Volatile private var diskDir: File = dirFor(initialSource, liveTrafficEnabled, darkModeActive)
     private val versionCounter = java.util.concurrent.atomic.AtomicLong(1L)
     val tileVersion: Long get() = versionCounter.get()
 
-    private fun baseNamespace(s: TileSource, traffic: Boolean): String =
-        if (s == TileSource.GOOGLE && traffic) TileSource.GOOGLE_TRAFFIC_NAMESPACE else s.cacheNamespace
+    private fun baseNamespace(s: TileSource, traffic: Boolean, dark: Boolean): String =
+        s.cacheNamespaceFor(traffic, dark)
 
-    private fun dirFor(s: TileSource, traffic: Boolean) =
-        File(context.cacheDir, baseNamespace(s, traffic)).apply { mkdirs() }
+    private fun dirFor(s: TileSource, traffic: Boolean, dark: Boolean) =
+        File(context.cacheDir, baseNamespace(s, traffic, dark)).apply { mkdirs() }
+
+    private fun trafficDir(dark: Boolean) =
+        File(context.cacheDir, TileSource.trafficNamespaceFor(dark)).apply { mkdirs() }
 
     private fun baseTtlMs(s: TileSource, traffic: Boolean): Long =
         if (s == TileSource.GOOGLE && traffic) TRAFFIC_TTL_MS else 0L
@@ -84,7 +89,7 @@ class TileProvider(
     private val inflight = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastFetchAt = 0L
 
-    // Self-wiring: react to Settings changes (provider, live-traffic toggle, Ola/TomTom/Mappls keys)
+    // Self-wiring: react to Settings changes (provider, theme mode, live-traffic toggle, Ola/TomTom/Mappls keys)
     // with no ViewModel plumbing. Held as fields — SharedPreferences keeps listeners weakly.
     private val prefListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         syncFromPrefs()
@@ -96,12 +101,30 @@ class TileProvider(
 
     private fun syncFromPrefs() {
         liveTrafficEnabled = MapPrefs.liveTraffic(context)
+        darkModeActive = MapPrefs.isDarkActive(context)
+        lastAutoThemeCheckMs = System.currentTimeMillis()
         tomtomTrafficKey = com.example.northstar.data.RoutePrefs.tomtomKey(context)
         val eff = MapPrefs.effectiveTileSource(context)
         apiKey = MapPrefs.apiKeyFor(context, eff)
         source = eff
-        diskDir = dirFor(eff, liveTrafficEnabled)
+        diskDir = dirFor(eff, liveTrafficEnabled, darkModeActive)
         versionCounter.incrementAndGet()
+    }
+
+    /** True when the Dash map should render in Dark mode (Light / Dark / Auto 18:30–05:59). */
+    fun isDarkThemeActive(): Boolean = darkModeActive
+
+    /** Re-evaluates Auto day/night boundaries every 30s so dusk/dawn transitions happen live mid-ride. */
+    fun refreshAutoThemeIfNeeded(nowMs: Long = System.currentTimeMillis()) {
+        if (nowMs - lastAutoThemeCheckMs < 30_000L) return
+        lastAutoThemeCheckMs = nowMs
+        val nextDark = MapPrefs.isDarkActive(context)
+        if (nextDark != darkModeActive) {
+            darkModeActive = nextDark
+            diskDir = dirFor(source, liveTrafficEnabled, nextDark)
+            versionCounter.incrementAndGet()
+            Log.i(TAG, "Auto map theme transitioned to ${if (nextDark) "DARK" else "LIGHT"}")
+        }
     }
 
     /**
@@ -110,32 +133,42 @@ class TileProvider(
      */
     fun setSource(newSource: TileSource) {
         liveTrafficEnabled = MapPrefs.liveTraffic(context)
+        darkModeActive = MapPrefs.isDarkActive(context)
+        lastAutoThemeCheckMs = System.currentTimeMillis()
         tomtomTrafficKey = com.example.northstar.data.RoutePrefs.tomtomKey(context)
         apiKey = MapPrefs.apiKeyFor(context, newSource)
-        val nextDir = dirFor(newSource, liveTrafficEnabled)
+        val nextDir = dirFor(newSource, liveTrafficEnabled, darkModeActive)
         val changed = newSource != source || nextDir.absolutePath != diskDir.absolutePath
         source = newSource
         diskDir = nextDir
         versionCounter.incrementAndGet()
-        if (changed) Log.i(TAG, "Tile source switched to ${newSource.displayName} (traffic=$liveTrafficEnabled)")
+        if (changed) {
+            Log.i(TAG, "Tile source switched to ${newSource.displayName} (traffic=$liveTrafficEnabled, dark=$darkModeActive)")
+        }
     }
 
     /** True when MapRenderer should composite TomTom's transparent live-traffic flow layer over base tiles. */
     fun shouldDrawTrafficOverlay(): Boolean =
         liveTrafficEnabled && source.supportsTrafficOverlay && !tomtomTrafficKey.isNullOrBlank()
 
-    /** Attribution string reflecting both the active base map and any live traffic overlay. */
-    fun activeAttribution(): String =
-        if (shouldDrawTrafficOverlay() && source != TileSource.TOMTOM_NIGHT) {
+    /** Attribution string reflecting the active base map, route traffic engine, and flow overlay. */
+    fun activeAttribution(routeTrafficEngine: String = ""): String = when {
+        shouldDrawTrafficOverlay() && source == TileSource.OLA_MAPS && routeTrafficEngine == "Ola" ->
+            "${source.attribution} · Traffic © Ola & TomTom"
+        shouldDrawTrafficOverlay() && source != TileSource.TOMTOM_NIGHT ->
             "${source.attribution} · Traffic © TomTom"
-        } else {
+        liveTrafficEnabled && routeTrafficEngine == "Ola" && source != TileSource.OLA_MAPS ->
+            "${source.attribution} · Route Traffic © Ola"
+        else ->
             source.attribution
-        }
+    }
 
-    /** Memory-cache key, namespaced by source (+ Google traffic mode) so styles never mix. */
-    private fun memKey(key: String) = "${baseNamespace(source, liveTrafficEnabled)}|$key"
+    /** Memory-cache key, namespaced by source + theme (+ Google traffic mode) so styles never mix. */
+    private fun memKey(key: String, dark: Boolean = darkModeActive) =
+        "${baseNamespace(source, liveTrafficEnabled, dark)}|$key"
 
-    private fun trafficMemKey(key: String) = "${TileSource.TOMTOM_TRAFFIC_NAMESPACE}|$key"
+    private fun trafficMemKey(key: String, dark: Boolean = darkModeActive) =
+        "${TileSource.trafficNamespaceFor(dark)}|$key"
 
     /** Non-blocking: returns the cached tile (revalidating stale traffic in background), else kicks off async load. */
     fun get(z: Int, x: Int, y: Int): Bitmap? {
@@ -143,7 +176,8 @@ class TileProvider(
         if (y < 0 || y >= max) return null
         val xw = ((x % max) + max) % max
         val key = "$z/$xw/$y"
-        val mk = memKey(key)
+        val dark = darkModeActive
+        val mk = memKey(key, dark)
         val ttl = baseTtlMs(source, liveTrafficEnabled)
         val now = System.currentTimeMillis()
 
@@ -153,7 +187,7 @@ class TileProvider(
                 if (inflight.add(mk)) {
                     scope.launch(Dispatchers.IO) {
                         try {
-                            fetchKey(z, xw, y, key)?.let { fresh ->
+                            fetchKey(z, xw, y, key, dark)?.let { fresh ->
                                 fetchedAtMs[mk] = System.currentTimeMillis()
                                 memory.put(mk, fresh)
                                 versionCounter.incrementAndGet()
@@ -167,19 +201,20 @@ class TileProvider(
             return cached
         }
 
+        val targetDir = dirFor(source, liveTrafficEnabled, dark)
         if (inflight.add(mk)) {
             scope.launch(Dispatchers.IO) {
                 try {
                     val raw = if (z > source.maxZoom) {
-                        synthesizeFromAncestor(z, xw, y)
+                        synthesizeFromAncestor(z, xw, y, dark)
                     } else {
-                        val diskPair = loadDiskWithAge(diskDir, key)
+                        val diskPair = loadDiskWithAge(targetDir, key)
                         val diskFresh = diskPair != null && (ttl <= 0L || now - diskPair.second <= ttl)
                         if (diskFresh) {
                             fetchedAtMs[mk] = diskPair!!.second
                             diskPair.first
                         } else {
-                            fetchKey(z, xw, y, key)?.also { fetchedAtMs[mk] = System.currentTimeMillis() }
+                            fetchKey(z, xw, y, key, dark)?.also { fetchedAtMs[mk] = System.currentTimeMillis() }
                                 ?: diskPair?.first?.also { fetchedAtMs[mk] = diskPair.second }
                         }
                     }
@@ -197,7 +232,7 @@ class TileProvider(
 
     /**
      * Non-blocking fetch for TomTom's transparent 256×256 real-time traffic flow overlay tile
-     * (`relative0-dark`), used on [TileSource.TOMTOM_NIGHT] and [TileSource.OLA_MAPS].
+     * (`relative0` in Light mode, `relative0-dark` in Dark mode), used on TomTom & Ola Maps.
      */
     fun getTrafficOverlay(z: Int, x: Int, y: Int): Bitmap? {
         if (!shouldDrawTrafficOverlay()) return null
@@ -205,7 +240,9 @@ class TileProvider(
         if (y < 0 || y >= max) return null
         val xw = ((x % max) + max) % max
         val key = "$z/$xw/$y"
-        val mk = trafficMemKey(key)
+        val dark = darkModeActive
+        val mk = trafficMemKey(key, dark)
+        val tDir = trafficDir(dark)
         val now = System.currentTimeMillis()
 
         memory.get(mk)?.let { cached ->
@@ -213,7 +250,7 @@ class TileProvider(
                 if (inflight.add(mk)) {
                     scope.launch(Dispatchers.IO) {
                         try {
-                            fetchTrafficOverlayTile(z, xw, y, key)?.let { fresh ->
+                            fetchTrafficOverlayTile(z, xw, y, key, dark, tDir)?.let { fresh ->
                                 fetchedAtMs[mk] = System.currentTimeMillis()
                                 memory.put(mk, fresh)
                                 versionCounter.incrementAndGet()
@@ -230,13 +267,13 @@ class TileProvider(
         if (inflight.add(mk)) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    val diskPair = loadDiskWithAge(trafficOverlayDir, key)
+                    val diskPair = loadDiskWithAge(tDir, key)
                     val diskFresh = diskPair != null && (now - diskPair.second <= TRAFFIC_TTL_MS)
                     val bmp = if (diskFresh) {
                         fetchedAtMs[mk] = diskPair!!.second
                         diskPair.first
                     } else {
-                        fetchTrafficOverlayTile(z, xw, y, key)?.also { fetchedAtMs[mk] = System.currentTimeMillis() }
+                        fetchTrafficOverlayTile(z, xw, y, key, dark, tDir)?.also { fetchedAtMs[mk] = System.currentTimeMillis() }
                     }
                     if (bmp != null) {
                         memory.put(mk, bmp)
@@ -264,14 +301,16 @@ class TileProvider(
      * 19–20): fetch the deepest real ancestor tile and upscale the matching sub-region to a
      * full 256 px tile. Memory-cached only — it's derived data, cheap to recreate.
      */
-    private fun synthesizeFromAncestor(z: Int, x: Int, y: Int): Bitmap? {
+    private fun synthesizeFromAncestor(z: Int, x: Int, y: Int, dark: Boolean = darkModeActive): Bitmap? {
         val za = source.maxZoom
         val d = z - za
         if (d <= 0 || d > 3) return null // >8× upscale is mush; renderer's fallback can cope
         val xa = x shr d; val ya = y shr d
         val ancKey = "$za/$xa/$ya"
-        val anc = memory.get(memKey(ancKey))
-            ?: (loadDisk(ancKey) ?: fetchKey(za, xa, ya, ancKey))?.also { memory.put(memKey(ancKey), it) }
+        val targetDir = dirFor(source, liveTrafficEnabled, dark)
+        val mk = memKey(ancKey, dark)
+        val anc = memory.get(mk)
+            ?: (loadDiskWithAge(targetDir, ancKey)?.first ?: fetchKey(za, xa, ya, ancKey, dark))?.also { memory.put(mk, it) }
             ?: return null
         val cells = 1 shl d
         val sub = anc.width / cells
@@ -396,11 +435,11 @@ class TileProvider(
      * requests for tiles of the same block wait on one fetch instead of duplicating it.
      * Returns null on any failure so the caller falls back to a single-tile fetch.
      */
-    private fun fetchBlock(z: Int, x: Int, y: Int): Bitmap? {
+    private fun fetchBlock(z: Int, x: Int, y: Int, dark: Boolean = darkModeActive): Bitmap? {
         val src = source
         val traffic = liveTrafficEnabled
-        val ns = baseNamespace(src, traffic)
-        val dir = diskDir
+        val ns = baseNamespace(src, traffic, dark)
+        val dir = dirFor(src, traffic, dark)
         val keyForSrc = if (src.requiresApiKey) apiKey else null
         if (src.requiresApiKey && keyForSrc == null) return null
 
@@ -413,13 +452,13 @@ class TileProvider(
         val existing = blocksInflight.putIfAbsent(blockKey, myLatch)
         if (existing != null) {
             try { existing.await(12, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) {}
-            return memory.get("$ns|$wantKey") ?: loadDisk(wantKey)
+            return memory.get("$ns|$wantKey") ?: loadDiskWithAge(dir, wantKey)?.first
         }
 
         try {
             blockPermits.acquire()
             try {
-                val urlStr = src.blockUrl(z, bx, by, keyForSrc) ?: return null
+                val urlStr = src.blockUrl(z, bx, by, keyForSrc, dark) ?: return null
                 val net = internetNetwork()
                 val url = URL(urlStr)
                 val conn = (net?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
@@ -472,8 +511,6 @@ class TileProvider(
 
     private fun diskFile(key: String) = File(diskDir, key.replace('/', '_') + ".png")
 
-    private fun loadDisk(key: String): Bitmap? = loadDiskWithAge(diskDir, key)?.first
-
     private fun loadDiskWithAge(dir: File, key: String): Pair<Bitmap, Long>? {
         val f = File(dir, key.replace('/', '_') + ".png")
         if (!f.exists()) return null
@@ -481,20 +518,20 @@ class TileProvider(
         return bmp to f.lastModified()
     }
 
-    private fun fetchKey(z: Int, x: Int, y: Int, key: String): Bitmap? {
+    private fun fetchKey(z: Int, x: Int, y: Int, key: String, dark: Boolean = darkModeActive): Bitmap? {
         val max = 1 shl z
         if (y < 0 || y >= max) return null
 
-        // Snapshot source + traffic + key + dir together so a mid-fetch switch can't write a tile
-        // from provider A into provider B's cache directory.
+        // Snapshot source + traffic + theme + key + dir together so a mid-fetch switch can't write
+        // a tile from provider/theme A into provider/theme B's cache directory.
         val src = source
         val traffic = liveTrafficEnabled
-        val dir = diskDir
+        val dir = dirFor(src, traffic, dark)
         val keyForSrc = if (src.requiresApiKey) apiKey else null
 
         // ── Batched path (Ola Maps / Mappls): one 512×512 image = the whole 2×2 block ──
-        if (src.blockUrl(z, 0, 0, "probe") != null && z <= src.maxZoom) {
-            fetchBlock(z, x, y)?.let { return it }
+        if (src.blockUrl(z, 0, 0, "probe", dark) != null && z <= src.maxZoom) {
+            fetchBlock(z, x, y, dark)?.let { return it }
             // fall through to single-tile fetch if the block path failed
         }
 
@@ -511,7 +548,7 @@ class TileProvider(
 
         val net = internetNetwork()
         return try {
-            val url = URL(src.url(z, x, ((y % max) + max) % max, keyForSrc, traffic))
+            val url = URL(src.url(z, x, ((y % max) + max) % max, keyForSrc, traffic, dark))
             val conn = (net?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
             applyProviderHeaders(conn, url)
             conn.connectTimeout = 8_000
@@ -536,7 +573,14 @@ class TileProvider(
         }
     }
 
-    private fun fetchTrafficOverlayTile(z: Int, x: Int, y: Int, key: String): Bitmap? {
+    private fun fetchTrafficOverlayTile(
+        z: Int,
+        x: Int,
+        y: Int,
+        key: String,
+        dark: Boolean,
+        tDir: File,
+    ): Bitmap? {
         val ttKey = tomtomTrafficKey?.takeIf { it.isNotBlank() } ?: return null
         val max = 1 shl z
         if (y < 0 || y >= max || z > 22) return null
@@ -548,7 +592,7 @@ class TileProvider(
 
         val net = internetNetwork()
         return try {
-            val url = URL(TileSource.tomtomTrafficFlowUrl(z, x, ((y % max) + max) % max, ttKey))
+            val url = URL(TileSource.tomtomTrafficFlowUrl(z, x, ((y % max) + max) % max, ttKey, dark))
             val conn = (net?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.connectTimeout = 8_000
@@ -560,7 +604,7 @@ class TileProvider(
             val bytes = conn.inputStream.use { it.readBytes() }
             conn.disconnect()
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-            File(trafficOverlayDir, key.replace('/', '_') + ".png").writeBytes(bytes)
+            File(tDir, key.replace('/', '_') + ".png").writeBytes(bytes)
             bmp
         } catch (e: Exception) {
             Log.w(TAG, "Traffic tile $key fetch failed: ${e.message}")

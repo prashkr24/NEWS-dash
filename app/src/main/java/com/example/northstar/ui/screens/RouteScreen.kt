@@ -105,6 +105,7 @@ fun RouteScreen(
                 riderLng = null,
                 dest = dest?.let { d -> if (d.lat != null && d.lng != null) d.lat to d.lng else null },
                 routePoints = routeState.route?.geometry.orEmpty(),
+                routeTrafficSpans = routeState.route?.trafficSpans.orEmpty(),
                 hasLocationPermission = true,
                 fitRoute = true,
                 modifier = Modifier.fillMaxSize(),

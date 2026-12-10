@@ -45,6 +45,7 @@ class Building3DRenderer(
     @Volatile private var reqLng = 0.0
     @Volatile private var reqZoom = 17.0
     @Volatile private var reqBearing = 0.0
+    @Volatile private var reqDark = true
 
     // Route baked into the style as GeoJSON: a pitched camera can't be overlaid with
     // flat-Mercator route drawing, so MapLibre renders the line in-scene instead.
@@ -52,10 +53,18 @@ class Building3DRenderer(
     private var lastRouteRef: List<GeoPoint>? = null
 
     /** Update the desired camera + route (cheap, any thread). Kick a render if idle. */
-    fun requestFor(lat: Double, lng: Double, zoom: Int, bearingDeg: Float, route: List<GeoPoint>) {
+    fun requestFor(
+        lat: Double,
+        lng: Double,
+        zoom: Int,
+        bearingDeg: Float,
+        route: List<GeoPoint>,
+        darkMode: Boolean = true,
+    ) {
         reqLat = lat; reqLng = lng
         reqZoom = zoom.toDouble().coerceIn(14.0, 19.0)  // extrusion only meaningful mid/high zoom
         reqBearing = bearingDeg.toDouble()
+        reqDark = darkMode
         if (route !== lastRouteRef) {   // same list instance -> JSON already built
             lastRouteRef = route
             routeCoordsJson = if (route.size >= 2)
@@ -71,6 +80,7 @@ class Building3DRenderer(
         if (busy) return
         busy = true
         try {
+            val dark = reqDark
             val cam = CameraPosition.Builder()
                 .target(LatLng(reqLat, reqLng))
                 .zoom(reqZoom)
@@ -80,7 +90,7 @@ class Building3DRenderer(
 
             val options = MapSnapshotter.Options(widthPx, heightPx)
                 .withPixelRatio(1f)
-                .withStyleBuilder(Style.Builder().fromJson(styleJson()))
+                .withStyleBuilder(Style.Builder().fromJson(styleJson(dark)))
                 .withCameraPosition(cam)
                 .withLogo(false)
 
@@ -113,13 +123,14 @@ class Building3DRenderer(
     /**
      * Liberty vector style + an extra fill-extrusion layer for buildings. We inject the
      * extrusion layer into the style JSON so buildings rise by their `render_height`.
-     * Colors are dark to match the dash's night aesthetic.
+     * Adapts between Light and Dark palettes to follow the Dash map theme setting.
      */
-    private fun styleJson(): String {
-        // Minimal OpenMapTiles-schema style over OpenFreeMap's vector tiles (same host the
-        // phone preview's Liberty style uses). Dark palette to match the dash aesthetic;
-        // buildings-3d extrudes by render_height; the active route (when present) is a
-        // GeoJSON source rendered in-scene so it aligns under the pitched camera.
+    private fun styleJson(dark: Boolean): String {
+        val bgHex = if (dark) "#0A111C" else "#ECE9E2"
+        val waterHex = if (dark) "#0E2233" else "#AAD3DF"
+        val roadHex = if (dark) "#2A3A52" else "#FFFFFF"
+        val bldgHex = if (dark) "#24406B" else "#D1CCC2"
+        val casingHex = if (dark) "#FFFFFF" else "#174EA6"
         val routeSource = routeCoordsJson?.let {
             """,
             "route": {
@@ -131,7 +142,7 @@ class Building3DRenderer(
         val routeLayers = if (routeCoordsJson != null) """,
             { "id": "route-casing", "type": "line", "source": "route",
               "layout": { "line-cap": "round", "line-join": "round" },
-              "paint": { "line-color": "#FFFFFF", "line-width": 9 } },
+              "paint": { "line-color": "$casingHex", "line-width": 9 } },
             { "id": "route-line", "type": "line", "source": "route",
               "layout": { "line-cap": "round", "line-join": "round" },
               "paint": { "line-color": "#2E7CF6", "line-width": 6 } }""" else ""
@@ -147,21 +158,21 @@ class Building3DRenderer(
           },
           "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
           "layers": [
-            { "id": "bg", "type": "background", "paint": { "background-color": "#0A111C" } },
+            { "id": "bg", "type": "background", "paint": { "background-color": "$bgHex" } },
             {
               "id": "water", "type": "fill", "source": "openmaptiles",
-              "source-layer": "water", "paint": { "fill-color": "#0E2233" }
+              "source-layer": "water", "paint": { "fill-color": "$waterHex" }
             },
             {
               "id": "roads", "type": "line", "source": "openmaptiles",
               "source-layer": "transportation",
-              "paint": { "line-color": "#2A3A52", "line-width": 1.5 }
+              "paint": { "line-color": "$roadHex", "line-width": 1.5 }
             },
             {
               "id": "buildings-3d", "type": "fill-extrusion", "source": "openmaptiles",
               "source-layer": "building", "minzoom": 14,
               "paint": {
-                "fill-extrusion-color": "#24406B",
+                "fill-extrusion-color": "$bldgHex",
                 "fill-extrusion-height": ["get", "render_height"],
                 "fill-extrusion-base": ["get", "render_min_height"],
                 "fill-extrusion-opacity": 0.9

@@ -27,7 +27,7 @@ object TomTomRouter {
     suspend fun routes(from: GeoPoint, to: GeoPoint, apiKey: String): List<Route> =
         withContext(Dispatchers.IO) {
             val url = "$BASE/${from.lat},${from.lng}:${to.lat},${to.lng}/json" +
-                    "?key=$apiKey&traffic=true&maxAlternatives=2" +
+                    "?key=$apiKey&traffic=true&sectionType=traffic&maxAlternatives=2" +
                     "&instructionsType=text&travelMode=motorcycle"
             try {
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -112,6 +112,29 @@ object TomTomRouter {
             }
         }
 
+        val trafficSpans = ArrayList<TrafficSpan>()
+        val sections = r.optJSONArray("sections")
+        if (sections != null) {
+            val maxIdx = geometry.size - 1
+            for (si in 0 until sections.length()) {
+                val sec = sections.getJSONObject(si)
+                if (!sec.optString("sectionType").equals("TRAFFIC", ignoreCase = true)) continue
+                val a = sec.optInt("startPointIndex", -1).coerceIn(0, maxIdx)
+                val b = sec.optInt("endPointIndex", -1).coerceIn(0, maxIdx)
+                if (b <= a) continue
+                val cat = sec.optString("simpleCategory").uppercase()
+                val mag = sec.optInt("magnitudeOfDelay", 1)
+                val spd = sec.optInt("effectiveSpeedInKmh", 25)
+                val level = classifyTomTomSection(cat, mag, spd)
+                val last = trafficSpans.lastOrNull()
+                if (last != null && last.level == level && a <= last.endIndex) {
+                    trafficSpans[trafficSpans.lastIndex] = last.copy(endIndex = maxOf(last.endIndex, b))
+                } else {
+                    trafficSpans.add(TrafficSpan(a, b, level))
+                }
+            }
+        }
+
         val summaryObj = r.optJSONObject("summary")
         val lengthM = summaryObj?.optDouble("lengthInMeters", cum.last()) ?: cum.last()
         val timeS = summaryObj?.optDouble("travelTimeInSeconds", 0.0) ?: 0.0
@@ -128,7 +151,22 @@ object TomTomRouter {
             totalSeconds = timeS, // traffic-aware when traffic=true
             cumulative = cum,
             summary = summary,
+            trafficSpans = trafficSpans,
+            trafficEngine = "TomTom",
         )
+    }
+
+    internal fun classifyTomTomSection(
+        simpleCategory: String,
+        magnitudeOfDelay: Int,
+        effectiveSpeedKmh: Int,
+    ): CongestionLevel = when {
+        simpleCategory.contains("CLOSURE") || magnitudeOfDelay >= 3 || effectiveSpeedKmh in 1..5 ->
+            CongestionLevel.SEVERE
+        magnitudeOfDelay == 2 || effectiveSpeedKmh in 6..14 ->
+            CongestionLevel.HEAVY
+        else ->
+            CongestionLevel.MODERATE
     }
 
     private fun mapManeuver(m: String): ManeuverType = when (m.uppercase()) {

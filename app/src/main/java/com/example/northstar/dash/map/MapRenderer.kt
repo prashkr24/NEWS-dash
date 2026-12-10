@@ -9,8 +9,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import com.example.northstar.dash.nav.CongestionLevel
 import com.example.northstar.dash.nav.GeoPoint
 import com.example.northstar.dash.nav.ManeuverType
+import com.example.northstar.dash.nav.TrafficSpan
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -41,6 +43,8 @@ class MapRenderer(private val tiles: TileProvider) {
         val destLng: Double? = null,
         val destName: String? = null,
         val route: List<GeoPoint> = emptyList(),
+        val routeTrafficSpans: List<TrafficSpan> = emptyList(),
+        val routeTrafficEngine: String = "",
         val routeSplitIndex: Int = 0,      // segment index where rider projects onto route
         val routeSplitPoint: GeoPoint? = null, // exact projected rider point on route (dims passed tail)
         val maneuverText: String? = null,  // e.g. "Left · 120 m" or "Take the flyover · 250 m"
@@ -101,6 +105,39 @@ class MapRenderer(private val tiles: TileProvider) {
         colorFilter = ColorMatrixColorFilter(sat)
     }
 
+    private val googleDarkTilePaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+        // Hue-preserving dark mode for Google Maps tiles (Invert → 180° W3C HueRotate → cool slate lift):
+        // turns bright white/beige roads & land into deep night slate while keeping Green/Amber/Red
+        // live-traffic congestion lines and deep navy water true to hue at zero extra tile downloads.
+        val m = ColorMatrix(
+            floatArrayOf(
+                -1f,  0f,  0f, 0f, 255f,
+                 0f, -1f,  0f, 0f, 255f,
+                 0f,  0f, -1f, 0f, 255f,
+                 0f,  0f,  0f, 1f,   0f,
+            )
+        )
+        val hue180 = ColorMatrix(
+            floatArrayOf(
+                -0.574f,  1.430f,  0.144f, 0f, 0f,
+                 0.426f,  0.430f,  0.144f, 0f, 0f,
+                 0.426f,  1.430f, -0.856f, 0f, 0f,
+                 0f,      0f,      0f,     1f, 0f,
+            )
+        )
+        val lift = ColorMatrix(
+            floatArrayOf(
+                0.90f, 0f,    0f,    0f, 16f,
+                0f,    0.90f, 0f,    0f, 20f,
+                0f,    0f,    0.90f, 0f, 28f,
+                0f,    0f,    0f,    1f,  0f,
+            )
+        )
+        m.postConcat(hue180)
+        m.postConcat(lift)
+        colorFilter = ColorMatrixColorFilter(m)
+    }
+
     private val trafficOverlayPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
         val sat = ColorMatrix().apply { setSaturation(1.30f) }
         colorFilter = ColorMatrixColorFilter(sat)
@@ -114,6 +151,31 @@ class MapRenderer(private val tiles: TileProvider) {
     private val routePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = routeBlue; style = Paint.Style.STROKE
         strokeWidth = 8f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    // Google-Maps-style real-time route congestion paints (Yellow/Amber = slow, Red = heavy, Maroon = severe)
+    private val trafficModCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(166, 86, 0); style = Paint.Style.STROKE
+        strokeWidth = 13f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val trafficModPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 171, 0); style = Paint.Style.STROKE // Vivid yellow-amber (#FFAB00)
+        strokeWidth = 8.4f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val trafficHeavyCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(138, 20, 16); style = Paint.Style.STROKE
+        strokeWidth = 13f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val trafficHeavyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = googleRed; style = Paint.Style.STROKE // Google Maps traffic red (#EA4335)
+        strokeWidth = 8.4f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val trafficSevereCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(74, 6, 6); style = Paint.Style.STROKE
+        strokeWidth = 13.4f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val trafficSeverePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(179, 20, 18); style = Paint.Style.STROKE // Severe jam maroon (#B31412)
+        strokeWidth = 8.6f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
     // Already-traveled route tail behind the rider — muted so loops/intersections stay unambiguous
     private val passedCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -201,6 +263,7 @@ class MapRenderer(private val tiles: TileProvider) {
     // Reused across frames (zero per-frame heap churn)
     private val routePath = Path()
     private val passedPath = Path()
+    private val trafficSpanPath = Path()
     private val riderPath = Path()
     private val pinPath = Path()
     private val iconPath = Path()
@@ -224,7 +287,8 @@ class MapRenderer(private val tiles: TileProvider) {
     fun draw(canvas: Canvas, f: Frame, skipBaseMap: Boolean = false) {
         val w = canvas.width
         val h = canvas.height
-        val isDark = tiles.source.isDarkTheme
+        tiles.refreshAutoThemeIfNeeded()
+        val isDark = tiles.isDarkThemeActive()
         if (!skipBaseMap) canvas.drawColor(if (isDark) darkBgColor else bgColor)
 
         val rotate = f.headingUp
@@ -322,6 +386,11 @@ class MapRenderer(private val tiles: TileProvider) {
                     for (i in 1 until f.route.size) routePath.lineTo(sx(f.route[i].lng), sy(f.route[i].lat))
                     canvas.drawPath(routePath, routeCasing)
                     canvas.drawPath(routePath, routePaint)
+                }
+
+                // Real-time traffic congestion (Yellow/Amber, Red, Dark-Red) overlaid on upcoming route
+                if (tiles.liveTrafficEnabled && f.routeTrafficSpans.isNotEmpty()) {
+                    drawUpcomingTrafficSpans(canvas, f, splitIdx, splitPt, ::sx, ::sy)
                 }
             }
         }
@@ -514,7 +583,7 @@ class MapRenderer(private val tiles: TileProvider) {
         }
 
         // ── Provider attribution (bottom-right, inset inside the circular bezel) ──
-        canvas.drawText(tiles.activeAttribution(), w - 16f, h - 7f, attributionPaint)
+        canvas.drawText(tiles.activeAttribution(f.routeTrafficEngine), w - 16f, h - 7f, attributionPaint)
 
         // ── Standby when nothing to show (readable text on both dark and light map bg) ──
         if (f.riderLat == null && f.destLat == null) {
@@ -522,6 +591,63 @@ class MapRenderer(private val tiles: TileProvider) {
             val msg = "WAYDASH · waiting for GPS"
             standbyPaint.getTextBounds(msg, 0, msg.length, textBounds)
             canvas.drawText(msg, (w - textBounds.width()) / 2f, h / 2f, standbyPaint)
+        }
+    }
+
+    /**
+     * Draws Google-Maps-style real-time congestion segments (Yellow/Amber = moderate, Red = heavy,
+     * Dark Maroon = severe) over the upcoming portion of the route ribbon.
+     * Two-pass (all casings first, then all cores) so adjacent Yellow → Red transitions meet
+     * smoothly with zero dark-cap seams, and segments behind [splitPt] stay muted grey.
+     */
+    private fun drawUpcomingTrafficSpans(
+        canvas: Canvas,
+        f: Frame,
+        splitIdx: Int,
+        splitPt: GeoPoint?,
+        sx: (Double) -> Float,
+        sy: (Double) -> Float,
+    ) {
+        val lastIdx = f.route.lastIndex
+        if (lastIdx < 1) return
+        for (pass in 0..1) {
+            for (span in f.routeTrafficSpans) {
+                if (span.level == CongestionLevel.NORMAL) continue
+                val endIdx = span.endIndex.coerceAtMost(lastIdx)
+                if (splitPt != null && endIdx <= splitIdx) continue
+                val startIdx = span.startIndex.coerceAtLeast(0)
+                if (endIdx <= startIdx) continue
+
+                trafficSpanPath.reset()
+                if (splitPt != null && startIdx <= splitIdx) {
+                    trafficSpanPath.moveTo(sx(splitPt.lng), sy(splitPt.lat))
+                    for (i in (splitIdx + 1)..endIdx) {
+                        trafficSpanPath.lineTo(sx(f.route[i].lng), sy(f.route[i].lat))
+                    }
+                } else {
+                    trafficSpanPath.moveTo(sx(f.route[startIdx].lng), sy(f.route[startIdx].lat))
+                    for (i in (startIdx + 1)..endIdx) {
+                        trafficSpanPath.lineTo(sx(f.route[i].lng), sy(f.route[i].lat))
+                    }
+                }
+
+                val paint = if (pass == 0) {
+                    when (span.level) {
+                        CongestionLevel.MODERATE -> trafficModCasing
+                        CongestionLevel.HEAVY    -> trafficHeavyCasing
+                        CongestionLevel.SEVERE   -> trafficSevereCasing
+                        CongestionLevel.NORMAL   -> continue
+                    }
+                } else {
+                    when (span.level) {
+                        CongestionLevel.MODERATE -> trafficModPaint
+                        CongestionLevel.HEAVY    -> trafficHeavyPaint
+                        CongestionLevel.SEVERE   -> trafficSeverePaint
+                        CongestionLevel.NORMAL   -> continue
+                    }
+                }
+                canvas.drawPath(trafficSpanPath, paint)
+            }
         }
     }
 
@@ -795,7 +921,12 @@ class MapRenderer(private val tiles: TileProvider) {
      * 3. else scale DOWN the four cached higher-zoom children into quadrants (zoom-OUT case).
      */
     private fun drawTileBestEffort(canvas: Canvas, z: Int, tx: Int, ty: Int, dst: RectF) {
-        val paint = if (tiles.source.isDarkTheme) darkTilePaint else tilePaint
+        val isDark = tiles.isDarkThemeActive()
+        val paint = when {
+            isDark && (tiles.source == TileSource.GOOGLE || tiles.source == TileSource.MAPLIBRE_3D) -> googleDarkTilePaint
+            isDark -> darkTilePaint
+            else -> tilePaint
+        }
         tiles.get(z, tx, ty)?.let { canvas.drawBitmap(it, null, dst, paint); return }
 
         var up = 1

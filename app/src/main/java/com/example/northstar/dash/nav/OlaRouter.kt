@@ -115,6 +115,7 @@ object OlaRouter {
             totalDurationSec = totalDur,
             summary = r.optString("summary").trim(),
             steps = rawSteps,
+            travelAdvisory = r.optString("travel_advisory").trim(),
         )
     }
 
@@ -125,6 +126,43 @@ object OlaRouter {
         val location: GeoPoint? = null,
     )
 
+    /**
+     * Parses Ola Maps' `travel_advisory` string (`"0,5,0|5,9,10|9,10,5|...|237,238,15"`),
+     * returned when `traffic_metadata=true`, into contiguous [TrafficSpan]s along [pointCount] vertices:
+     *  • `0`      → [CongestionLevel.NORMAL] (blue navigation line)
+     *  • `1..7`   (`5`)  → [CongestionLevel.MODERATE] (yellow / amber slow traffic)
+     *  • `8..12`  (`10`) → [CongestionLevel.HEAVY] (red heavy congestion)
+     *  • `>= 13`  (`15+`)→ [CongestionLevel.SEVERE] (dark-red gridlock)
+     */
+    internal fun parseTravelAdvisory(advisory: String?, pointCount: Int): List<TrafficSpan> {
+        if (advisory.isNullOrBlank() || pointCount < 2) return emptyList()
+        val maxIdx = pointCount - 1
+        val out = ArrayList<TrafficSpan>()
+        for (token in advisory.split('|')) {
+            if (token.isBlank()) continue
+            val parts = token.split(',')
+            if (parts.size < 3) continue
+            val a = parts[0].trim().toIntOrNull()?.coerceIn(0, maxIdx) ?: continue
+            val b = parts[1].trim().toIntOrNull()?.coerceIn(0, maxIdx) ?: continue
+            val code = parts[2].trim().toIntOrNull() ?: continue
+            if (b <= a) continue
+            val level = when {
+                code <= 0      -> CongestionLevel.NORMAL
+                code <= 7      -> CongestionLevel.MODERATE
+                code <= 12     -> CongestionLevel.HEAVY
+                else           -> CongestionLevel.SEVERE
+            }
+            if (level == CongestionLevel.NORMAL) continue
+            val last = out.lastOrNull()
+            if (last != null && last.level == level && a <= last.endIndex) {
+                out[out.lastIndex] = last.copy(endIndex = maxOf(last.endIndex, b))
+            } else {
+                out.add(TrafficSpan(a, b, level))
+            }
+        }
+        return out
+    }
+
     internal fun buildRouteFromParsed(
         encodedPolyline: String?,
         decodedGeometry: List<GeoPoint>? = null,
@@ -132,6 +170,7 @@ object OlaRouter {
         totalDurationSec: Double,
         summary: String,
         steps: List<RawStep>,
+        travelAdvisory: String? = null,
     ): Route? {
         val geometry = decodedGeometry ?: encodedPolyline?.let { PolylineCodec.decode(it) }.orEmpty()
         if (geometry.size < 2) return null
@@ -172,13 +211,31 @@ object OlaRouter {
             )
         }
 
+        val trafficSpans = parseTravelAdvisory(travelAdvisory, geometry.size)
+        var heavyMeters = 0.0
+        var modMeters = 0.0
+        for (sp in trafficSpans) {
+            val d = (cum[sp.endIndex] - cum[sp.startIndex]).coerceAtLeast(0.0)
+            if (sp.level == CongestionLevel.HEAVY || sp.level == CongestionLevel.SEVERE) heavyMeters += d
+            else if (sp.level == CongestionLevel.MODERATE) modMeters += d
+        }
+        val trafficNote = when {
+            heavyMeters >= 500.0 -> "Heavy traffic"
+            modMeters + heavyMeters >= 1_000.0 -> "Moderate traffic"
+            else -> null
+        }
+        val enrichedSummary = listOfNotNull(summary.takeIf { it.isNotBlank() }, trafficNote)
+            .joinToString(" · ")
+
         return Route(
             geometry = geometry,
             maneuvers = maneuvers,
             totalMeters = if (totalDistMeters > 0.0) totalDistMeters else cum.last(),
             totalSeconds = totalDurationSec,
             cumulative = cum,
-            summary = summary,
+            summary = enrichedSummary,
+            trafficSpans = trafficSpans,
+            trafficEngine = "Ola",
         )
     }
 

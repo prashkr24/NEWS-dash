@@ -66,6 +66,7 @@ data class DashUiState(
     val riderBearing: Float = 0f,
     val destLatLng: Pair<Double, Double>? = null,
     val routePoints: List<GeoPoint> = emptyList(),
+    val routeTrafficSpans: List<com.example.northstar.dash.nav.TrafficSpan> = emptyList(),
 )
 
 class DashViewModel(app: Application) : AndroidViewModel(app) {
@@ -186,6 +187,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var offRouteSince = 0L
     @Volatile private var lastRerouteAt = 0L
     @Volatile private var rerouting = false
+    @Volatile private var lastRouteTrafficRefreshMs = 0L
+    @Volatile private var refreshingRouteTraffic = false
     // Debounce for the "Recalculating" state (ignore 1-frame off-route GPS blips).
     @Volatile private var offRouteStreakStart = 0L
     // Keep "Recalculating" on screen a beat after it clears, so a fast reroute is still seen.
@@ -844,6 +847,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             destinationName = name, hasRoute = false,
             destLatLng = if (lat != null && lng != null) lat to lng else null,
             routePoints = emptyList(),
+            routeTrafficSpans = emptyList(),
         ) }
         destLat = lat
         destLng = lng
@@ -877,6 +881,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             hasRoute = false,
             destLatLng = null,
             routePoints = emptyList(),
+            routeTrafficSpans = emptyList(),
             remainingKm = null,
             etaMinutes = null,
             maneuver = null,
@@ -917,9 +922,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (r != null) {
                 route = r
+                lastRouteTrafficRefreshMs = System.currentTimeMillis()
                 tiles.prefetchRoute(r.geometry)
-                _ui.update { it.copy(hasRoute = true, routePoints = r.geometry) }
-                android.util.Log.i("DashViewModel", "Route ready: ${r.geometry.size} pts, ${r.totalMeters.toInt()} m")
+                _ui.update { it.copy(hasRoute = true, routePoints = r.geometry, routeTrafficSpans = r.trafficSpans) }
+                android.util.Log.i("DashViewModel", "Route ready: ${r.geometry.size} pts, ${r.totalMeters.toInt()} m, trafficSpans=${r.trafficSpans.size}")
             } else {
                 android.util.Log.w("DashViewModel", "Router returned null")
             }
@@ -1201,8 +1207,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        // Recompute the route if the rider has clearly left it for a few seconds.
+        // Recompute the route if the rider has clearly left it for a few seconds, or periodically
+        // refresh live Yellow/Red route traffic congestion ahead without changing route geometry.
         maybeReroute(offRoute, loc)
+        maybeRefreshRouteTraffic(offRoute, loc)
 
         // Screen-off & stationary-aware GPS health:
         //  • Actively nudge FUSED/GPS if no callback arrived in >3.5s (screen-off Android GNSS
@@ -1361,6 +1369,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val centerLng = if (haveTarget) camLng else 0.0
         val camHeading = if (haveTarget) camHdg else heading
 
+        tiles.refreshAutoThemeIfNeeded(nowTickMs)
         val sig = buildString {
             // High resolution (6 dp ≈ 0.1 m, 0.1° heading) so every smoothed step redraws
             // for buttery motion. Safe from standstill jitter because the camera is fed the
@@ -1374,6 +1383,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             append(displayedEtaMin ?: -1); append(if (recalculating) "R" else "_")
             append(gpsStatus.ordinal)
             append(if (r != null) r.geometry.size else 0)
+            append(r?.trafficSpans?.hashCode() ?: 0)
+            append(r?.trafficEngine ?: "")
             append(com.example.northstar.dash.DashAlertBus.active()?.title ?: "")
             append(com.example.northstar.dash.DashAlertBus.badgeCount())
             append(lastNextManeuver?.instruction ?: "")
@@ -1382,6 +1393,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             append(activeCall?.caller ?: ""); append(activeCall?.source ?: "")
             append("|TS=").append(tiles.source.id)
                 .append(if (tiles.liveTrafficEnabled) "1" else "0")
+                .append(if (tiles.isDarkThemeActive()) "D" else "L")
                 .append("#").append(tiles.tileVersion)
             if (isWelcomeAnimActive(nowTickMs)) {
                 append("W").append((nowTickMs - welcomeAnimStartMs) / 80L)
@@ -1424,12 +1436,13 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             val took = System.currentTimeMillis() - startMs
             if (r != null) {
                 route = r
+                lastRouteTrafficRefreshMs = System.currentTimeMillis()
                 progressM = 0.0
                 lastRouteSplitIdx = 0
                 lastRouteSnapPt = null
                 offRouteSince = 0L
                 tiles.prefetchRoute(r.geometry)
-                _ui.update { it.copy(hasRoute = true, routePoints = r.geometry) }
+                _ui.update { it.copy(hasRoute = true, routePoints = r.geometry, routeTrafficSpans = r.trafficSpans) }
                 android.util.Log.i("DashViewModel", "Reroute ok: ${r.geometry.size} pts, ${r.totalMeters.toInt()} m")
                 com.example.northstar.data.RideDiagnostics.log("reroute", "new route in ${took}ms (${r.geometry.size} pts, ${r.totalMeters.toInt()} m)")
             } else {
@@ -1437,6 +1450,63 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 com.example.northstar.data.RideDiagnostics.log("reroute", "FAILED after ${took}ms (no internet?)")
             }
             rerouting = false
+        }
+    }
+
+    /**
+     * Refreshes real-time Yellow/Red congestion ahead on the active route every 2 minutes
+     * (or within 3s if the rider switched routing engine to Ola Maps / TomTom mid-ride),
+     * projecting fresh congestion onto the existing polyline without changing the chosen route.
+     */
+    private fun maybeRefreshRouteTraffic(offRoute: Boolean, loc: android.location.Location?) {
+        val cur = route ?: return
+        val dLat = destLat ?: return
+        val dLng = destLng ?: return
+        if (offRoute || loc == null || rerouting || refreshingRouteTraffic || !tiles.liveTrafficEnabled) return
+
+        val prefEngine = com.example.northstar.data.RoutePrefs.engine(getApplication())
+        val wantedTrafficTag = when (prefEngine) {
+            com.example.northstar.data.RoutePrefs.ENGINE_OLA -> "Ola"
+            com.example.northstar.data.RoutePrefs.ENGINE_TOMTOM -> "TomTom"
+            else -> ""
+        }
+        if (wantedTrafficTag.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        val engineSwitched = cur.trafficEngine != wantedTrafficTag
+        val intervalMs = if (engineSwitched) 3_000L else 120_000L
+        if (now - lastRouteTrafficRefreshMs < intervalMs) return
+
+        lastRouteTrafficRefreshMs = now
+        refreshingRouteTraffic = true
+        val splitSnapshot = lastRouteSplitIdx
+        viewModelScope.launch {
+            try {
+                val fresh = com.example.northstar.dash.nav.RoutingHub.route(
+                    getApplication(),
+                    GeoPoint(loc.latitude, loc.longitude),
+                    GeoPoint(dLat, dLng),
+                )
+                val active = route
+                if (fresh != null && active != null && active.geometry === cur.geometry) {
+                    val projected = Route.projectTrafficSpans(
+                        targetGeometry = active.geometry,
+                        existingSpans = if (engineSwitched) emptyList() else active.trafficSpans,
+                        freshRoute = fresh,
+                        fromIndex = splitSnapshot,
+                    )
+                    val updated = active.copy(
+                        trafficSpans = projected,
+                        trafficEngine = fresh.trafficEngine,
+                    )
+                    route = updated
+                    _ui.update { it.copy(routeTrafficSpans = projected) }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("DashViewModel", "Live route traffic refresh failed: ${e.message}")
+            } finally {
+                refreshingRouteTraffic = false
+            }
         }
     }
 
@@ -1484,6 +1554,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             destLng = destLng,
             destName = _ui.value.destinationName,
             route = route?.geometry ?: emptyList(),
+            routeTrafficSpans = route?.trafficSpans ?: emptyList(),
+            routeTrafficEngine = route?.trafficEngine ?: "",
             routeSplitIndex = lastRouteSplitIdx,
             routeSplitPoint = if (_ui.value.offRoute) null else lastRouteSnapPt,
             maneuverText = dashManText,
@@ -1510,7 +1582,14 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         var drew3d = false
         if (use3d) {
             ensure3dRenderer(bmp.width, bmp.height)
-            building3d?.requestFor(centerLat, centerLng, zoom, if (headingUp) heading else 0f, route?.geometry ?: emptyList())
+            building3d?.requestFor(
+                centerLat,
+                centerLng,
+                zoom,
+                if (headingUp) heading else 0f,
+                route?.geometry ?: emptyList(),
+                darkMode = tiles.isDarkThemeActive(),
+            )
             building3d?.latestBitmap?.let { snap ->
                 canvas.drawBitmap(snap, null, android.graphics.RectF(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat()), null)
                 // Route + rider + ETA + attribution still drawn on top by MapRenderer's overlay

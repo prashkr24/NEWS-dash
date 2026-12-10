@@ -374,7 +374,7 @@ class DashCallAndFlyoverTest {
     }
 
     @Test
-    fun tileSources_buildGoogleTrafficTomTomNightAndOlaMapsUrlsCorrectly() {
+    fun tileSources_buildGoogleTrafficTomTomAndOlaMapsLightAndDarkUrlsCorrectly() {
         val gPlain = com.example.northstar.dash.map.TileSource.GOOGLE.url(15, 23444, 15226, liveTraffic = false)
         assertTrue(gPlain.contains("lyrs=m&"))
         assertFalse(gPlain.contains("traffic"))
@@ -382,20 +382,67 @@ class DashCallAndFlyoverTest {
         val gTraffic = com.example.northstar.dash.map.TileSource.GOOGLE.url(15, 23444, 15226, liveTraffic = true)
         assertTrue(gTraffic.contains("lyrs=m,traffic&"))
 
-        val ttNight = com.example.northstar.dash.map.TileSource.TOMTOM_NIGHT.url(16, 46888, 30452, apiKey = "tt_test_key")
-        assertTrue(ttNight.contains("/map/1/tile/basic/night/16/46888/30452.png"))
-        assertTrue(ttNight.contains("view=IN"))
-        assertTrue(ttNight.contains("key=tt_test_key"))
+        val ttLight = com.example.northstar.dash.map.TileSource.TOMTOM_NIGHT.url(
+            16, 46888, 30452, apiKey = "tt_test_key", darkMode = false,
+        )
+        assertTrue(ttLight.contains("/map/1/tile/basic/main/16/46888/30452.png"))
+        assertTrue(ttLight.contains("view=IN"))
+        assertEquals(
+            "tiles_tomtom_light_v1",
+            com.example.northstar.dash.map.TileSource.TOMTOM_NIGHT.cacheNamespaceFor(liveTraffic = true, darkMode = false),
+        )
 
-        val ttFlow = com.example.northstar.dash.map.TileSource.tomtomTrafficFlowUrl(16, 46888, 30452, "tt_test_key")
-        assertTrue(ttFlow.contains("/traffic/map/4/tile/flow/relative0-dark/16/46888/30452.png"))
+        val ttNight = com.example.northstar.dash.map.TileSource.TOMTOM_NIGHT.url(
+            16, 46888, 30452, apiKey = "tt_test_key", darkMode = true,
+        )
+        assertTrue(ttNight.contains("/map/1/tile/basic/night/16/46888/30452.png"))
+        assertEquals(
+            "tiles_tomtom_night_v1",
+            com.example.northstar.dash.map.TileSource.TOMTOM_NIGHT.cacheNamespaceFor(liveTraffic = true, darkMode = true),
+        )
+
+        val ttFlowLight = com.example.northstar.dash.map.TileSource.tomtomTrafficFlowUrl(
+            16, 46888, 30452, "tt_test_key", darkMode = false,
+        )
+        assertTrue(ttFlowLight.contains("/traffic/map/4/tile/flow/relative0/16/46888/30452.png"))
+
+        val ttFlowDark = com.example.northstar.dash.map.TileSource.tomtomTrafficFlowUrl(
+            16, 46888, 30452, "tt_test_key", darkMode = true,
+        )
+        // Always uses vivid relative0 so yellow/orange traffic lines never dim into olive-brown in dark mode
+        assertTrue(ttFlowDark.contains("/traffic/map/4/tile/flow/relative0/16/46888/30452.png"))
 
         // At XYZ z=1, 2x2 block (0,0) covers the whole 512x512 world centred at (0,0) with MapLibre zoom z-1 = 0
-        val olaBlock = com.example.northstar.dash.map.TileSource.OLA_MAPS.blockUrl(1, 0, 0, "ola_test_key")!!
+        val olaLightBlock = com.example.northstar.dash.map.TileSource.OLA_MAPS.blockUrl(
+            1, 0, 0, "ola_test_key", darkMode = false,
+        )!!
+        assertEquals(
+            "https://api.olamaps.io/tiles/v1/styles/default-light-standard/static/0.000000,0.000000,0/512x512.png?api_key=ola_test_key",
+            olaLightBlock,
+        )
+        assertEquals(
+            "tiles_ola_light_v1",
+            com.example.northstar.dash.map.TileSource.OLA_MAPS.cacheNamespaceFor(liveTraffic = true, darkMode = false),
+        )
+
+        val olaDarkBlock = com.example.northstar.dash.map.TileSource.OLA_MAPS.blockUrl(
+            1, 0, 0, "ola_test_key", darkMode = true,
+        )!!
         assertEquals(
             "https://api.olamaps.io/tiles/v1/styles/default-dark-standard/static/0.000000,0.000000,0/512x512.png?api_key=ola_test_key",
-            olaBlock,
+            olaDarkBlock,
         )
+        assertEquals(
+            "tiles_ola_dark_v1",
+            com.example.northstar.dash.map.TileSource.OLA_MAPS.cacheNamespaceFor(liveTraffic = true, darkMode = true),
+        )
+
+        // Auto day/night window: Light 06:00..18:29, Dark 18:30..05:59
+        assertFalse(com.example.northstar.data.MapPrefs.isNightHour(14, 0))
+        assertFalse(com.example.northstar.data.MapPrefs.isNightHour(18, 29))
+        assertTrue(com.example.northstar.data.MapPrefs.isNightHour(18, 30))
+        assertTrue(com.example.northstar.data.MapPrefs.isNightHour(5, 59))
+        assertFalse(com.example.northstar.data.MapPrefs.isNightHour(6, 0))
     }
 
     @Test
@@ -418,16 +465,85 @@ class DashCallAndFlyoverTest {
                     location = GeoPoint(40.7, -120.95),
                 ),
             ),
+            travelAdvisory = "0,1,10",
         )!!
 
         assertEquals(4200.0, r.totalMeters, 0.1)
         assertEquals(540.0, r.totalSeconds, 0.1)
-        assertEquals("Outer Ring Road", r.summary)
+        assertEquals("Ola", r.trafficEngine)
+        assertEquals(1, r.trafficSpans.size)
+        assertEquals(com.example.northstar.dash.nav.CongestionLevel.HEAVY, r.trafficSpans[0].level)
+        assertTrue(r.summary.startsWith("Outer Ring Road"))
         assertTrue(r.maneuvers.any { it.flyover && it.instruction == "Take the flyover" })
         assertTrue(r.maneuvers.any { it.type == ManeuverType.TURN_LEFT })
         assertEquals(
             ManeuverType.ROUNDABOUT,
             com.example.northstar.dash.nav.OlaRouter.mapManeuver("roundabout-left", "At the roundabout"),
+        )
+    }
+
+    @Test
+    fun realTimeRouteTraffic_parsesOlaTravelAdvisoryTomTomSectionsAndLiveMidRideProjection() {
+        // Ola travel_advisory: 0=NORMAL (omitted), 5=MODERATE (yellow), 10=HEAVY (red), 15=SEVERE (maroon)
+        val spans = com.example.northstar.dash.nav.OlaRouter.parseTravelAdvisory(
+            "0,4,0|4,7,5|7,9,5|9,14,10|14,18,0|18,20,15",
+            pointCount = 21,
+        )
+        assertEquals(3, spans.size)
+        assertEquals(
+            com.example.northstar.dash.nav.TrafficSpan(4, 9, com.example.northstar.dash.nav.CongestionLevel.MODERATE),
+            spans[0],
+        )
+        assertEquals(
+            com.example.northstar.dash.nav.TrafficSpan(9, 14, com.example.northstar.dash.nav.CongestionLevel.HEAVY),
+            spans[1],
+        )
+        assertEquals(
+            com.example.northstar.dash.nav.TrafficSpan(18, 20, com.example.northstar.dash.nav.CongestionLevel.SEVERE),
+            spans[2],
+        )
+
+        // TomTom section classification
+        assertEquals(
+            com.example.northstar.dash.nav.CongestionLevel.MODERATE,
+            com.example.northstar.dash.nav.TomTomRouter.classifyTomTomSection("JAM", 1, 22),
+        )
+        assertEquals(
+            com.example.northstar.dash.nav.CongestionLevel.HEAVY,
+            com.example.northstar.dash.nav.TomTomRouter.classifyTomTomSection("JAM", 2, 9),
+        )
+        assertEquals(
+            com.example.northstar.dash.nav.CongestionLevel.SEVERE,
+            com.example.northstar.dash.nav.TomTomRouter.classifyTomTomSection("ROAD_CLOSURE", 4, 0),
+        )
+
+        // Mid-ride live traffic projection updates yellow/red jams ahead without altering route geometry
+        val pts = (0..10).map { i -> GeoPoint(12.9200, 77.6200 + i * 0.0010) }
+        val cum = DoubleArray(pts.size) { i -> i * 108.0 }
+        val freshFromIdx3 = Route(
+            geometry = pts.subList(3, pts.size),
+            maneuvers = emptyList(),
+            totalMeters = 756.0,
+            totalSeconds = 180.0,
+            cumulative = DoubleArray(pts.size - 3) { i -> i * 108.0 },
+            trafficSpans = listOf(
+                com.example.northstar.dash.nav.TrafficSpan(1, 3, com.example.northstar.dash.nav.CongestionLevel.MODERATE), // pts 4..6
+                com.example.northstar.dash.nav.TrafficSpan(4, 6, com.example.northstar.dash.nav.CongestionLevel.HEAVY),    // pts 7..9
+            ),
+            trafficEngine = "Ola",
+        )
+        val projected = Route.projectTrafficSpans(
+            targetGeometry = pts,
+            existingSpans = emptyList(),
+            freshRoute = freshFromIdx3,
+            fromIndex = 3,
+        )
+        assertEquals(
+            listOf(
+                com.example.northstar.dash.nav.TrafficSpan(4, 6, com.example.northstar.dash.nav.CongestionLevel.MODERATE),
+                com.example.northstar.dash.nav.TrafficSpan(7, 9, com.example.northstar.dash.nav.CongestionLevel.HEAVY),
+            ),
+            projected,
         )
     }
 }

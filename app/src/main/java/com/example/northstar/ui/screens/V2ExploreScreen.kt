@@ -548,6 +548,7 @@ fun V2ExploreScreen(
         val dest = routeState.destination
         val destCoords = if (dest?.lat != null && dest.lng != null) dest.lat to dest.lng else dashUi.destLatLng
         val routePts = routeState.route?.geometry ?: dashUi.routePoints
+        val routeSpans = routeState.route?.trafficSpans ?: dashUi.routeTrafficSpans
 
         Box(
             modifier = Modifier
@@ -561,6 +562,7 @@ fun V2ExploreScreen(
                 riderLng = origin?.second ?: dashUi.riderLng,
                 dest = destCoords,
                 routePoints = routePts,
+                routeTrafficSpans = routeSpans,
                 hasLocationPermission = hasLocPerm,
                 fitRoute = destCoords != null && routePts.isNotEmpty(),
                 modifier = Modifier.fillMaxSize(),
