@@ -219,6 +219,37 @@ class DashCallAndFlyoverTest {
     }
 
     @Test
+    fun batteryGuard_nonBikeBluetoothDevicesDoNotWakeAutoConnect() {
+        val major = android.bluetooth.BluetoothClass.Device.Major::class.java
+        fun m(name: String) = major.getField(name).getInt(null)
+        // Watches, phones, laptops, keyboards never wake the bike-Wi-Fi hunt…
+        for (cls in listOf("WEARABLE", "HEALTH", "PHONE", "COMPUTER", "PERIPHERAL", "IMAGING", "TOY")) {
+            assertFalse(cls, FastReconnectManager.isWakeRelevantBtMajorClass(m(cls), nameLooksBikeRelated = false))
+        }
+        // …unless the name is bike/helmet related.
+        assertTrue(FastReconnectManager.isWakeRelevantBtMajorClass(m("WEARABLE"), nameLooksBikeRelated = true))
+        // Audio (helmet intercoms), unknown class, and unreadable class still wake it.
+        assertTrue(FastReconnectManager.isWakeRelevantBtMajorClass(m("AUDIO_VIDEO"), nameLooksBikeRelated = false))
+        assertTrue(FastReconnectManager.isWakeRelevantBtMajorClass(m("UNCATEGORIZED"), nameLooksBikeRelated = false))
+        assertTrue(FastReconnectManager.isWakeRelevantBtMajorClass(null, nameLooksBikeRelated = false))
+    }
+
+    @Test
+    fun batteryGuard_rxWatchdogExpiresEvenWhenFirstFrameWasNeverAcked() {
+        val t0 = 1_000_000L
+        // Post-ack: healthy within 6s, expired past 6s
+        assertFalse(com.example.northstar.dash.DashSession.isRxWatchdogExpired(t0 + 5_000L, loggedFirstAck = true, lastRxMs = t0, streamingStartedMs = t0))
+        assertTrue(com.example.northstar.dash.DashSession.isRxWatchdogExpired(t0 + 7_000L, loggedFirstAck = true, lastRxMs = t0, streamingStartedMs = t0))
+
+        // Never acked a frame: grace window up to 20s, then expires so GPS/encoder/locks stop
+        assertFalse(com.example.northstar.dash.DashSession.isRxWatchdogExpired(t0 + 15_000L, loggedFirstAck = false, lastRxMs = 0L, streamingStartedMs = t0))
+        assertTrue(com.example.northstar.dash.DashSession.isRxWatchdogExpired(t0 + 21_000L, loggedFirstAck = false, lastRxMs = 0L, streamingStartedMs = t0))
+        // Non-ack packets keep the grace window alive, but once they stop for >20s it expires
+        assertFalse(com.example.northstar.dash.DashSession.isRxWatchdogExpired(t0 + 25_000L, loggedFirstAck = false, lastRxMs = t0 + 10_000L, streamingStartedMs = t0))
+        assertTrue(com.example.northstar.dash.DashSession.isRxWatchdogExpired(t0 + 31_000L, loggedFirstAck = false, lastRxMs = t0 + 10_000L, streamingStartedMs = t0))
+    }
+
+    @Test
     fun pocketAutoConnect_bootScheduleAndScanRateLimiterStayWithinAndroidQuota() {
         val checks = FastReconnectManager.buildPostIgnitionCheckDelaysSec()
         val scans = FastReconnectManager.buildWifiScanTriggerDelaysSec()

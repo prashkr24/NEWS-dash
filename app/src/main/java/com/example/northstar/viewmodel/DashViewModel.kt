@@ -402,8 +402,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     DashState.READY -> {
                         authAttempts = 0
                         _ui.update { it.copy(retryAttempt = 0) }
-                        // If we connected headlessly in the background, we deferred starting GPS
-                        // and RideRecorder to save battery until the Dash handshake actually succeeded.
+                        // If we connected headlessly in the background, we deferred starting GPS,
+                        // LOCATION FGS type, and RideRecorder until the Dash handshake succeeded.
+                        DashKeepAliveService.upgradeToLocation(getApplication())
                         location.start()
                         startRecording()
                         startStream()
@@ -424,6 +425,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     // The handshake to fw 11.63 is flaky — a single failed attempt is normal.
                     // Auto-retry (WiFi is already up) instead of making the rider re-tap Connect.
                     DashState.ERROR -> {
+                        teardown()   // stop encoder/stream loop immediately; READY restarts it if we reconnect
                         if (userWantsConnection &&
                             wifiManager.state.value.status == WifiConnStatus.CONNECTED &&
                             authAttempts < MAX_AUTH_ATTEMPTS

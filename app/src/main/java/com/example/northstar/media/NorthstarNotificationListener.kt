@@ -204,8 +204,9 @@ class NorthstarNotificationListener : NotificationListenerService() {
         registerAudioRingingWatchers()
         runCatching {
             com.example.northstar.dash.FastReconnectManager.sync(applicationContext)
-            com.example.northstar.dash.FastReconnectManager.checkActiveWifiAndAutoConnect(applicationContext)
-            com.example.northstar.dash.FastReconnectManager.checkScanAndAutoConnect(applicationContext)
+            if (!com.example.northstar.dash.FastReconnectManager.isConnectedToValidatedInternetWifi(applicationContext)) {
+                com.example.northstar.dash.FastReconnectManager.checkActiveWifiAndAutoConnect(applicationContext)
+            }
         }
         // Pick up any call that is already ringing when the listener binds.
         rescanActiveCallNotifications()

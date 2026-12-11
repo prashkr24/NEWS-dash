@@ -39,11 +39,13 @@ class DashKeepAliveService : Service() {
         const val ACTION_STOP  = "com.example.northstar.DASH_STOP"
         const val ACTION_USER_DISCONNECT = "com.example.northstar.DASH_USER_DISCONNECT"
         private const val EXTRA_FROM_BG = "from_background"
+        private const val EXTRA_NEED_LOCATION = "need_location"
 
         @Volatile var isRunning = false
             private set
         @Volatile var hasLocationFgsType = false
             private set
+        @Volatile private var wantRunning = false
         @Volatile private var activeInstance: DashKeepAliveService? = null
         @Volatile private var currentTitle = "WayDash — linking to Tripper Dash…"
         @Volatile private var currentText = "Connecting Wi-Fi & authenticating Dash"
@@ -108,14 +110,20 @@ class DashKeepAliveService : Service() {
             }
         }
 
-        fun start(context: Context, fromBackground: Boolean = false): Boolean {
+        fun start(
+            context: Context,
+            fromBackground: Boolean = false,
+            needLocation: Boolean = !fromBackground,
+        ): Boolean {
             val appCtx = context.applicationContext
+            wantRunning = true
             acquireSessionLocks(appCtx)
             currentTitle = "WayDash — linking to Tripper Dash…"
             currentText = "Connecting Wi-Fi & authenticating Dash"
             val i = Intent(appCtx, DashKeepAliveService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_FROM_BG, fromBackground)
+                .putExtra(EXTRA_NEED_LOCATION, needLocation)
             return runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(i)
                 else appCtx.startService(i)
@@ -127,7 +135,28 @@ class DashKeepAliveService : Service() {
             }
         }
 
+        /**
+         * Promotes an active session's FGS to include `FOREGROUND_SERVICE_TYPE_LOCATION` once the
+         * Dash handshake actually succeeds and GPS starts (so background Wi-Fi probes never trigger
+         * Android's location indicator or hold a location FGS if the bike isn't there).
+         */
+        fun upgradeToLocation(context: Context) {
+            if (!wantRunning || hasLocationFgsType) return
+            val appCtx = context.applicationContext
+            val i = Intent(appCtx, DashKeepAliveService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_FROM_BG, false)
+                .putExtra(EXTRA_NEED_LOCATION, true)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(i)
+                else appCtx.startService(i)
+            }.onFailure { e ->
+                Log.w(TAG, "upgradeToLocation skipped (${e.message})")
+            }
+        }
+
         fun updateStatus(context: Context, title: String, text: String) {
+            if (!wantRunning) return
             currentTitle = title
             currentText = text
             val svc = activeInstance
@@ -143,11 +172,13 @@ class DashKeepAliveService : Service() {
 
         fun stop(context: Context) {
             val appCtx = context.applicationContext
+            wantRunning = false
             releaseSessionLocks()
+            // Always call stopService unconditionally (don't gate on isRunning): if start() was just
+            // called and onStartCommand hasn't run yet, skipping stopService would let the service
+            // come up moments later and hold locks/location FGS with no active Dash session.
             runCatching {
-                if (isRunning) {
-                    appCtx.stopService(Intent(appCtx, DashKeepAliveService::class.java))
-                }
+                appCtx.stopService(Intent(appCtx, DashKeepAliveService::class.java))
             }
             runCatching {
                 appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
@@ -215,6 +246,7 @@ class DashKeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_USER_DISCONNECT -> {
+                wantRunning = false
                 com.example.northstar.dash.FastReconnectManager.notifyManualDisconnect()
                 com.example.northstar.viewmodel.DashViewModel.getInstance(applicationContext).disconnect()
                 isRunning = false
@@ -225,6 +257,21 @@ class DashKeepAliveService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                wantRunning = false
+                isRunning = false
+                hasLocationFgsType = false
+                activeInstance = null
+                releaseSessionLocks()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            null -> {
+                // Null intent = Android re-created the service on its own (e.g. after the process
+                // was killed). The streaming pipeline lives in DashViewModel, which died with the
+                // process, so there is no session to keep alive — holding a location FGS plus
+                // wake/Wi-Fi locks here only drained GPS & battery with the app unused.
+                Log.i(TAG, "System restart with no Dash session — stopping instead of holding GPS/locks")
+                wantRunning = false
                 isRunning = false
                 hasLocationFgsType = false
                 activeInstance = null
@@ -233,26 +280,54 @@ class DashKeepAliveService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
+                if (!wantRunning) {
+                    // stop() was called before this startForegroundService() intent was delivered.
+                    // Satisfy Android O+'s foreground-start requirement briefly without acquiring
+                    // locks or LOCATION FGS type, then tear down immediately.
+                    Log.i(TAG, "Start intent arrived after stop() — exiting without acquiring locks")
+                    runCatching {
+                        ensureChannelStatic(this)
+                        val notif = buildNotificationStatic(this)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                        } else {
+                            startForeground(NOTIF_ID, notif)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            stopForeground(true)
+                        }
+                    }
+                    isRunning = false
+                    hasLocationFgsType = false
+                    activeInstance = null
+                    releaseSessionLocks()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 activeInstance = this
                 val fromBg = intent?.getBooleanExtra(EXTRA_FROM_BG, false) == true
-                startForegroundLocks(fromBg)
+                val needLocation = intent?.getBooleanExtra(EXTRA_NEED_LOCATION, !fromBg) ?: !fromBg
+                startForegroundLocks(fromBg, needLocation)
             }
         }
-        // START_STICKY: if the OS kills us under memory pressure, restart so the
-        // ride keeps streaming.
-        return START_STICKY
+        // START_NOT_STICKY: never auto-resurrect without a live session (see null branch above).
+        // A real ride re-starts the service explicitly via start() on (auto-)connect.
+        return START_NOT_STICKY
     }
 
-    private fun startForegroundLocks(fromBackground: Boolean) {
+    private fun startForegroundLocks(fromBackground: Boolean, needLocation: Boolean) {
         ensureChannelStatic(this)
         val notif = buildNotificationStatic(this)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Always request FOREGROUND_SERVICE_TYPE_LOCATION whenever location permission is
-                // granted: on Android 14–16, battery-optimization exemption (Unrestricted) AND
-                // ACCESS_BACKGROUND_LOCATION both authorize starting location FGS from background,
-                // which keeps screen-off pocket GPS alive without throttling!
-                val wantLoc = hasLocationPermission()
+                // Only request FOREGROUND_SERVICE_TYPE_LOCATION when GPS is actually needed
+                // (foreground connect or once Dash auth succeeds in background); pure background
+                // Wi-Fi probes stay CONNECTED_DEVICE-only so Android's location indicator never
+                // lights up unless a real Dash session is active.
+                val wantLoc = needLocation && hasLocationPermission()
                 val primaryType = if (wantLoc) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
@@ -272,7 +347,7 @@ class DashKeepAliveService : Service() {
                 }
             } else {
                 startForeground(NOTIF_ID, notif)
-                hasLocationFgsType = hasLocationPermission()
+                hasLocationFgsType = needLocation && hasLocationPermission()
             }
             isRunning = true
             acquireLocks()

@@ -43,10 +43,13 @@ class DashAutoConnectReceiver : BroadcastReceiver() {
         val appCtx = context.applicationContext
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
 
-        // Acquire a bounded pocket WakeLock immediately BEFORE returning from onReceive() so
-        // Android's Doze & Cached App Freezer cannot freeze the process mid-handshake while
-        // the phone screen is OFF in the rider's pocket.
-        FastReconnectManager.acquirePocketWakeLock(appCtx)
+        // Battery: only the "phone already joined the bike Wi-Fi" path grabs the pocket WakeLock up
+        // front. Other triggers acquire their own bounded lock only when they actually start work
+        // (schedulePostBluetoothChecks / onWifiNetworkPendingIntent), so ignored or rate-limited
+        // broadcasts (watch/earbud reconnects, BLE re-sightings) no longer keep the CPU awake.
+        if (action == WifiManager.ACTION_WIFI_NETWORK_SUGGESTION_POST_CONNECTION) {
+            FastReconnectManager.acquirePocketWakeLock(appCtx)
+        }
         val pendingResult = goAsync()
         Thread {
             try {
@@ -66,13 +69,17 @@ class DashAutoConnectReceiver : BroadcastReceiver() {
                         DashViewModel.getInstance(appCtx).autoConnectFromBackground()
                     }
                     BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                        Log.i(TAG, "Bluetooth ACL connected → scheduling screen-off bike Wi-Fi scans (0s..60s)")
-                        FastReconnectManager.schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
+                        if (FastReconnectManager.isWakeRelevantBtIntent(appCtx, intent)) {
+                            Log.i(TAG, "Bluetooth ACL connected → scheduling screen-off bike Wi-Fi scans (0s..60s)")
+                            FastReconnectManager.schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
+                        }
                     }
                     BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
                     BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                         val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                        if (st == BluetoothProfile.STATE_CONNECTED) {
+                        if (st == BluetoothProfile.STATE_CONNECTED &&
+                            FastReconnectManager.isWakeRelevantBtIntent(appCtx, intent)
+                        ) {
                             Log.i(TAG, "Bluetooth profile connected ($action) → scheduling screen-off bike Wi-Fi scans")
                             FastReconnectManager.schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
                         }
@@ -85,7 +92,6 @@ class DashAutoConnectReceiver : BroadcastReceiver() {
                     Intent.ACTION_MY_PACKAGE_REPLACED -> {
                         Log.i(TAG, "Boot/update ($action) → syncing Wireless Auto-Connect suggestions & watchers")
                         FastReconnectManager.sync(appCtx, forceReset = false)
-                        FastReconnectManager.schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
                     }
                 }
             } catch (e: Exception) {

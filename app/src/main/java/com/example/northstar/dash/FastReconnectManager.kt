@@ -81,9 +81,21 @@ object FastReconnectManager {
     private const val BG_SCAN_WINDOW_MS = 125_000L
     private const val BG_SCAN_MAX_PER_WINDOW = 4
     private const val BG_SCAN_MIN_INTERVAL_MS = 5_500L
-    private const val BLE_WAKE_COOLDOWN_MS = 35_000L
-    private const val MOTION_WAKE_COOLDOWN_MS = 120_000L
-    private const val SCREEN_ON_SCAN_COOLDOWN_MS = 15_000L
+    // BLE FIRST_MATCH fires once on entering range; 10-min cooldown backstops chipsets that
+    // re-deliver matches, preventing an idle battery loop when a JioTag/helmet sits at home.
+    private const val BLE_WAKE_COOLDOWN_MS = 10 * 60_000L
+    // Battery: significant-motion fires on every walk; kept as constant for legacy helpers.
+    private const val MOTION_WAKE_COOLDOWN_MS = 15 * 60_000L
+    // Full post-Bluetooth schedule (62s wake lock + 4 scans) at most once per 2 minutes, so
+    // earbuds/watches flapping their connection can't keep the phone awake.
+    private const val POST_BT_FULL_SCHEDULE_COOLDOWN_MS = 120_000L
+    // Collapse bursts of passive network callbacks on a non-internet Wi-Fi into one check per
+    // network per window (validated internet Wi-Fi is skipped entirely — it can't be the Dash).
+    private const val NETWORK_CHECK_DEBOUNCE_MS_UNVALIDATED = 3_000L
+    // Passive OS scan results are read (a location access) ONLY during an active wake window or
+    // in-flight Dash connect, and at most this often.
+    private const val PASSIVE_SCAN_READ_MIN_GAP_MS = 10_000L
+    private const val ACTIVE_WAKE_WINDOW_MS = 75_000L
     private const val MAX_BLE_FILTERS = 8
     private const val BLE_PENDING_INTENT_REQ_CODE = 4709
     private const val WIFI_PENDING_INTENT_REQ_CODE = 4710
@@ -106,8 +118,12 @@ object FastReconnectManager {
     @Volatile private var lastAutoTriggerMs = 0L
     @Volatile private var lastBleWakeMs = 0L
     @Volatile private var lastMotionWakeMs = 0L
-    @Volatile private var lastScreenOnScanMs = 0L
     @Volatile private var lastPostBtScheduleMs = 0L
+    @Volatile private var lastFullPostBtScheduleMs = 0L
+    @Volatile private var lastPassiveScanReadMs = 0L
+    @Volatile private var activeWakeWindowUntilMs = 0L
+    private val networkCheckSync = Any()
+    private val lastNetworkCheckMs = HashMap<String, Long>()
     @Volatile private var lastTriggeredScanTimestampUs = 0L
     @Volatile private var lastSyncedSignature: String? = null
     @Volatile private var lastBleFilterSignature: String? = null
@@ -148,6 +164,43 @@ object FastReconnectManager {
     /** Gentle 2-scan wakeup schedule when `TYPE_SIGNIFICANT_MOTION` wakes out of Deep Doze. */
     internal fun buildMotionScanTriggerDelaysSec(): LongArray =
         longArrayOf(3L, 22L)
+
+    /**
+     * Pure helper: should a Bluetooth link of this [android.bluetooth.BluetoothClass.Device.Major]
+     * wake the bike-Wi-Fi hunt? Smartwatches/fitness bands, phones, computers, keyboards/mice and
+     * imaging devices reconnect constantly through the day and are never the bike or a helmet
+     * intercom, so they're ignored (unless their name looks bike/helmet-related).
+     */
+    internal fun isWakeRelevantBtMajorClass(majorClass: Int?, nameLooksBikeRelated: Boolean): Boolean {
+        if (nameLooksBikeRelated) return true
+        return when (majorClass) {
+            android.bluetooth.BluetoothClass.Device.Major.WEARABLE,
+            android.bluetooth.BluetoothClass.Device.Major.HEALTH,
+            android.bluetooth.BluetoothClass.Device.Major.PHONE,
+            android.bluetooth.BluetoothClass.Device.Major.COMPUTER,
+            android.bluetooth.BluetoothClass.Device.Major.PERIPHERAL,
+            android.bluetooth.BluetoothClass.Device.Major.IMAGING,
+            android.bluetooth.BluetoothClass.Device.Major.TOY -> false
+            else -> true
+        }
+    }
+
+    private fun nameLooksBikeRelated(name: String?): Boolean {
+        val n = name.orEmpty()
+        return n.isNotBlank() && BIKE_BT_NAME_TOKENS.any { n.contains(it, ignoreCase = true) }
+    }
+
+    /** True when the Bluetooth device in a connection broadcast could plausibly be the bike/helmet. */
+    @SuppressLint("MissingPermission")
+    fun isWakeRelevantBtIntent(context: Context, intent: Intent): Boolean {
+        val dev = androidx.core.content.IntentCompat.getParcelableExtra(
+            intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java,
+        ) ?: return true
+        val canReadName = DeviceReadiness.hasBluetoothConnectPermission(context.applicationContext)
+        val name = if (canReadName) runCatching { dev.name }.getOrNull() else null
+        val major = if (canReadName) runCatching { dev.bluetoothClass?.majorDeviceClass }.getOrNull() else null
+        return isWakeRelevantBtMajorClass(major, nameLooksBikeRelated(name))
+    }
 
     /** Pure gate helper (unit-testable without Android framework mocks). */
     internal fun shouldAllowAutoConnect(
@@ -294,20 +347,22 @@ object FastReconnectManager {
 
     fun notifySessionStarted() {
         // DashWifiManager now owns its session holdNetworkCallback & DashKeepAliveService locks.
+        lastBleWakeMs = 0L
         releasePocketWifiDemand()
         releasePocketWakeLock()
     }
 
     fun notifySessionEnded() {
         lastSessionEndMs = System.currentTimeMillis()
+        lastBleWakeMs = 0L
+        activeWakeWindowUntilMs = 0L
         releasePocketWifiDemand()
         releasePocketWakeLock()
         val ctx = synchronized(wifiDemandSync) { demandAppCtx }
         if (ctx != null) {
             scanExecutor.schedule({
                 syncWifiPendingIntentWake(ctx, forceRearm = true)
-                syncBleIgnitionWake(ctx, forceRearm = true)
-                syncMotionPocketWake(ctx)
+                syncBleIgnitionWake(ctx, forceRearm = false)
             }, 3L, TimeUnit.SECONDS)
         }
     }
@@ -331,6 +386,17 @@ object FastReconnectManager {
         val connMgr = cm(context)
         connMgr.allNetworks.any { net ->
             connMgr.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+    }.getOrDefault(false)
+
+    /** True when the phone is on a normal internet-validated Wi-Fi (home/office — never the Dash). */
+    @SuppressLint("MissingPermission")
+    internal fun isConnectedToValidatedInternetWifi(context: Context): Boolean = runCatching {
+        val connMgr = cm(context)
+        connMgr.allNetworks.any { net ->
+            val caps = connMgr.getNetworkCapabilities(net) ?: return@any false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         }
     }.getOrDefault(false)
 
@@ -398,7 +464,7 @@ object FastReconnectManager {
         }.getOrDefault(false)
     }
 
-    /** Ensure passive OS listeners, PendingIntent Wi-Fi wake, motion DSP, and BLE wake filters are registered. */
+    /** Ensure passive OS listeners, PendingIntent Wi-Fi wake, and bike-specific BLE wake filters are registered. */
     fun ensureWatchersRegistered(context: Context) {
         val appCtx = context.applicationContext
         synchronized(wifiDemandSync) { if (demandAppCtx == null) demandAppCtx = appCtx }
@@ -407,7 +473,9 @@ object FastReconnectManager {
         registerPassiveScanWatcher(appCtx)
         registerRuntimePocketTriggers(appCtx)
         syncBleIgnitionWake(appCtx)
-        syncMotionPocketWake(appCtx)
+        // Battery/location: walking around at home/office used to trigger TYPE_SIGNIFICANT_MOTION
+        // → 40s WakeLock + Wi-Fi demand + Wi-Fi scans. Ensure any previously armed trigger is off.
+        disarmMotionPocketWake(appCtx)
     }
 
     /**
@@ -421,9 +489,17 @@ object FastReconnectManager {
         wifiPendingIntentRegistered = false
         activeWifiPendingIntent = null
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
-        acquirePocketWakeLock(appCtx, 25_000L)
         ensureWatchersRegistered(appCtx)
-        scheduleNetworkCheck(appCtx, network)
+        // Joining a normal internet Wi-Fi (home/office) is never the Dash AP — don't grab a
+        // WakeLock or read SSID/location info for it.
+        val isValidatedInternet = network != null && runCatching {
+            cm(appCtx).getNetworkCapabilities(network)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }.getOrDefault(false)
+        if (!isValidatedInternet) {
+            acquirePocketWakeLock(appCtx, 10_000L)
+            scheduleNetworkCheck(appCtx, network)
+        }
         scanExecutor.schedule({
             syncWifiPendingIntentWake(appCtx)
         }, 5L, TimeUnit.SECONDS)
@@ -437,12 +513,14 @@ object FastReconnectManager {
     fun onAppForegrounded(context: Context) {
         val appCtx = context.applicationContext
         lastSessionEndMs = 0L
+        activeWakeWindowUntilMs = maxOf(activeWakeWindowUntilMs, System.currentTimeMillis() + 15_000L)
         ensureWatchersRegistered(appCtx)
         val vm = DashViewModel.getInstance(appCtx)
         val stage = vm.ui.value.stage
         if (stage in listOf(ConnStage.STREAMING, ConnStage.WIFI, ConnStage.AUTH)) {
-            if (!DashKeepAliveService.isRunning || !DashKeepAliveService.hasLocationFgsType) {
-                DashKeepAliveService.start(appCtx, fromBackground = false)
+            val needLoc = stage == ConnStage.STREAMING
+            if (!DashKeepAliveService.isRunning || (needLoc && !DashKeepAliveService.hasLocationFgsType)) {
+                DashKeepAliveService.start(appCtx, fromBackground = false, needLocation = needLoc)
             }
             if (stage == ConnStage.STREAMING) {
                 vm.onForegroundLocationUpgrade()
@@ -466,18 +544,17 @@ object FastReconnectManager {
         val vm = DashViewModel.getInstance(appCtx)
         if (vm.ui.value.stage == ConnStage.STREAMING || vm.ui.value.stage == ConnStage.AUTH) return
         lastBleWakeMs = now
+        // Do NOT force-rearm BLE scanning here: CALLBACK_TYPE_FIRST_MATCH stays armed in the BT
+        // controller and fires again automatically only after the device leaves range and returns.
+        // Force-rearming every 50s caused an infinite wake/scan loop when a JioTag/helmet was at home!
         schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
-        // Re-arm hardware BLE tracking after the boot window so future rides in the same day wake cleanly.
-        scanExecutor.schedule({
-            syncBleIgnitionWake(appCtx, forceRearm = true)
-        }, 50L, TimeUnit.SECONDS)
     }
 
     /**
-     * Triggered by the zero-permission hardware wake-up DSP [Sensor.TYPE_SIGNIFICANT_MOTION] when
-     * the phone has been sitting stationary in Deep Doze and the rider walks up to / mounts the bike.
-     * Covers rides where NO Bluetooth helmet/intercom connects on ignition!
+     * Legacy significant-motion hook (no longer armed in [ensureWatchersRegistered] to protect
+     * idle battery & prevent background location accesses while walking with the app unused).
      */
+    @Suppress("unused")
     private fun onSignificantMotionWake(appCtx: Context) {
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
         val vm = DashViewModel.getInstance(appCtx)
@@ -529,22 +606,29 @@ object FastReconnectManager {
         val appCtx = context.applicationContext
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
         val now = System.currentTimeMillis()
-        val alreadyScheduledRecently = now - lastPostBtScheduleMs < 8_000L
+        // Already riding — nothing to wake up for.
+        val curStage = runCatching { DashViewModel.getInstance(appCtx).ui.value.stage }.getOrNull()
+        if (curStage == ConnStage.STREAMING) return
         lastPostBtScheduleMs = now
+
+        // Repeat triggers inside the cooldown (earbuds/watch reconnect churn, BLE re-sightings,
+        // charger plug/unplug) do a single cheap check WITHOUT re-acquiring/extending the wake
+        // lock and Wi-Fi demand — those extensions used to keep the phone awake indefinitely.
+        if (now - lastFullPostBtScheduleMs < POST_BT_FULL_SCHEDULE_COOLDOWN_MS) {
+            scanExecutor.execute {
+                checkActiveWifiAndAutoConnect(appCtx)
+                checkScanAndAutoConnect(appCtx)
+            }
+            return
+        }
+        lastFullPostBtScheduleMs = now
+        activeWakeWindowUntilMs = maxOf(activeWakeWindowUntilMs, now + ACTIVE_WAKE_WINDOW_MS)
 
         acquirePocketWakeLock(appCtx, POCKET_WAKELOCK_MS)
         acquirePocketWifiDemand(appCtx, POCKET_WIFI_DEMAND_MS)
         ensureWatchersRegistered(appCtx)
         if (!isCurrentlyOnBikeWifi(appCtx)) {
             sync(appCtx, forceReset = false)
-        }
-
-        if (alreadyScheduledRecently) {
-            scanExecutor.execute {
-                checkActiveWifiAndAutoConnect(appCtx)
-                checkScanAndAutoConnect(appCtx)
-            }
-            return
         }
 
         for (delaySec in buildPostIgnitionCheckDelaysSec()) {
@@ -781,17 +865,15 @@ object FastReconnectManager {
             sigParts += "name:$learnedSsid"
         }
 
-        // 3. Bonded bike / Tripper / helmet intercom Bluetooth MACs (prioritize known bike/helmet
-        // tokens first, then include remaining bonded devices up to MAX_BLE_FILTERS so custom-named
-        // intercoms or cluster modules still wake the phone in the pocket).
+        // 3. Bonded bike / Tripper / helmet intercom Bluetooth MACs — ONLY devices whose name looks
+        // bike/helmet-related. Adding every bonded device (watches, earbuds, car kits) made the
+        // hardware scanner wake WayDash on their constant advertisements → heavy background drain.
         if (DeviceReadiness.hasBluetoothConnectPermission(appCtx)) {
             val bonded = runCatching { adapter.bondedDevices }.getOrNull().orEmpty().toList()
-            val prioritized = bonded.sortedByDescending { dev ->
-                val name = runCatching { dev.name.orEmpty() }.getOrDefault("")
-                BIKE_BT_NAME_TOKENS.any { token -> name.contains(token, ignoreCase = true) }
-            }
-            for (dev in prioritized) {
+            for (dev in bonded) {
                 if (filters.size >= MAX_BLE_FILTERS) break
+                val name = runCatching { dev.name.orEmpty() }.getOrDefault("")
+                if (!nameLooksBikeRelated(name)) continue
                 val addr = dev.address?.uppercase().orEmpty()
                 if (BluetoothAdapter.checkBluetoothAddress(addr) && seenMacs.add(addr)) {
                     filters += ScanFilter.Builder().setDeviceAddress(addr).build()
@@ -800,7 +882,13 @@ object FastReconnectManager {
             }
         }
 
-        if (filters.isEmpty()) return
+        if (filters.isEmpty()) {
+            // No bike-specific target → make sure no (possibly older, broader) hardware scan
+            // armed by a previous app version/process keeps waking us.
+            lastBleFilterSignature = null
+            runCatching { scanner.stopScan(buildBleWakePendingIntent(appCtx)) }
+            return
+        }
         val sig = sigParts.sorted().joinToString("|")
         if (!forceRearm && sig == lastBleFilterSignature) return
 
@@ -809,10 +897,11 @@ object FastReconnectManager {
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
                 .setReportDelay(0L)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                // FIRST_MATCH: one wake when the bike/tag comes into range, not one per advert.
                 settingsBuilder
-                    .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                    .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                    .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
+                    .setCallbackType(ScanSettings.CALLBACK_TYPE_FIRST_MATCH)
+                    .setMatchMode(ScanSettings.MATCH_MODE_STICKY)
+                    .setNumOfMatches(ScanSettings.MATCH_NUM_ONE_ADVERTISEMENT)
             }
             val pi = buildBleWakePendingIntent(appCtx)
             runCatching { scanner.stopScan(pi) }
@@ -921,12 +1010,13 @@ object FastReconnectManager {
                     if (!DashPrefs.wirelessAutoConnect(appCtx)) return
                     when (act) {
                         BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                            if (!isWakeRelevantBtIntent(appCtx, intent)) return
                             Log.i(TAG, "Runtime ACL_CONNECTED → waking screen-off Wi-Fi scanner")
                             schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
                         }
                         BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED -> {
                             val st = intent.getIntExtra(BluetoothAdapter.EXTRA_CONNECTION_STATE, -1)
-                            if (st == BluetoothAdapter.STATE_CONNECTED) {
+                            if (st == BluetoothAdapter.STATE_CONNECTED && isWakeRelevantBtIntent(appCtx, intent)) {
                                 Log.i(TAG, "Runtime BT STATE_CONNECTED → waking screen-off Wi-Fi scanner")
                                 schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
                             }
@@ -934,32 +1024,29 @@ object FastReconnectManager {
                         BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
                         BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
                             val st = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                            if (st == BluetoothProfile.STATE_CONNECTED) {
+                            if (st == BluetoothProfile.STATE_CONNECTED && isWakeRelevantBtIntent(appCtx, intent)) {
                                 Log.i(TAG, "Runtime BT profile connected ($act) → waking screen-off Wi-Fi scanner")
                                 schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
                             }
                         }
                         Intent.ACTION_POWER_CONNECTED -> {
-                            Log.i(TAG, "USB/Power connected (handlebar ignition?) → checking bike Wi-Fi")
-                            schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
+                            // Plugging into a wall charger at home/office (validated internet Wi-Fi)
+                            // shouldn't hold a 62s WakeLock + low-latency Wi-Fi lock + 4 Wi-Fi scans.
+                            if (!isConnectedToValidatedInternetWifi(appCtx)) {
+                                Log.i(TAG, "USB/Power connected (handlebar ignition?) → checking bike Wi-Fi")
+                                schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
+                            }
                         }
                         Intent.ACTION_USER_PRESENT,
                         Intent.ACTION_SCREEN_ON -> {
+                            // Battery/location: everyday phone unlocks shouldn't trigger Wi-Fi
+                            // scans or location-bearing SSID reads. Only nudge an in-flight
+                            // connection attempt that is already waiting for the bike AP.
                             scanExecutor.execute {
                                 val stage = DashViewModel.getInstance(appCtx).ui.value.stage
-                                if (stage != ConnStage.STREAMING && stage != ConnStage.AUTH) {
-                                    val now = System.currentTimeMillis()
-                                    if (!isCurrentlyOnBikeWifi(appCtx) &&
-                                        now - lastScreenOnScanMs >= SCREEN_ON_SCAN_COOLDOWN_MS &&
-                                        now - lastManualDisconnectMs >= MANUAL_DISCONNECT_COOLDOWN_MS
-                                    ) {
-                                        lastScreenOnScanMs = now
-                                        acquirePocketWifiDemand(appCtx, 22_000L)
-                                        triggerThrottledBackgroundWifiScan(appCtx)
-                                    }
+                                if (stage == ConnStage.WIFI) {
+                                    checkActiveWifiAndAutoConnect(appCtx)
                                 }
-                                checkActiveWifiAndAutoConnect(appCtx)
-                                checkScanAndAutoConnect(appCtx)
                             }
                         }
                     }
@@ -1059,7 +1146,10 @@ object FastReconnectManager {
                     .build()
 
                 val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
+                    // No FLAG_INCLUDE_LOCATION_INFO: with it, every RSSI/capability change on any
+                    // Wi-Fi delivered location-bearing callbacks that Android counted as WayDash
+                    // location access (permanent location indicator + wakeups with app unused).
+                    object : ConnectivityManager.NetworkCallback() {
                         override fun onAvailable(network: Network) {
                             scheduleNetworkCheck(appCtx, network)
                         }
@@ -1104,8 +1194,12 @@ object FastReconnectManager {
                     appCtx,
                     object : BroadcastReceiver() {
                         override fun onReceive(ctx: Context?, intent: Intent?) {
-                            scheduleNetworkCheck(appCtx, null)
-                            scanExecutor.schedule({ syncWifiPendingIntentWake(appCtx) }, 1L, TimeUnit.SECONDS)
+                            if (!isConnectedToValidatedInternetWifi(appCtx)) {
+                                scheduleNetworkCheck(appCtx, null)
+                            }
+                            if (!isAnyWifiConnected(appCtx)) {
+                                scanExecutor.schedule({ syncWifiPendingIntentWake(appCtx) }, 1L, TimeUnit.SECONDS)
+                            }
                         }
                     },
                     filter,
@@ -1119,6 +1213,30 @@ object FastReconnectManager {
     }
 
     private fun scheduleNetworkCheck(appCtx: Context, network: Network?) {
+        val stage = runCatching { DashViewModel.getInstance(appCtx).ui.value.stage }.getOrNull()
+        if (stage == ConnStage.STREAMING) return
+        val inProgress = stage == ConnStage.WIFI || stage == ConnStage.AUTH
+        if (!inProgress) {
+            // The Tripper AP never has validated internet. A validated network (home/office
+            // Wi-Fi) can't be the Dash, and its frequent RSSI/capability callbacks used to trigger
+            // 4 SSID reads (location accesses) each — skip them entirely.
+            if (network != null) {
+                val caps = runCatching { cm(appCtx).getNetworkCapabilities(network) }.getOrNull()
+                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+            }
+            val key = network?.toString() ?: "any"
+            val now = System.currentTimeMillis()
+            val debounced = synchronized(networkCheckSync) {
+                val last = lastNetworkCheckMs[key] ?: 0L
+                if (now - last < NETWORK_CHECK_DEBOUNCE_MS_UNVALIDATED) true
+                else {
+                    if (lastNetworkCheckMs.size > 32) lastNetworkCheckMs.clear()
+                    lastNetworkCheckMs[key] = now
+                    false
+                }
+            }
+            if (debounced) return
+        }
         scanExecutor.execute {
             checkActiveWifiAndAutoConnect(appCtx, candidateNetwork = network)
         }
@@ -1263,7 +1381,17 @@ object FastReconnectManager {
                 scanExecutor,
                 object : WifiManager.ScanResultsCallback() {
                     override fun onScanResultsAvailable() {
-                        checkActiveWifiAndAutoConnect(appCtx)
+                        val stage = runCatching { DashViewModel.getInstance(appCtx).ui.value.stage }.getOrNull()
+                        if (stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return
+                        val now = System.currentTimeMillis()
+                        val inActiveWindow = stage == ConnStage.WIFI || now <= activeWakeWindowUntilMs
+                        // Android attributes every WifiManager.getScanResults() call as a
+                        // background Location access. When idle (outside a bike BT/BLE/USB wake
+                        // window), do NOT touch scanResults — OS WifiNetworkSuggestion / Saved
+                        // Wi-Fi auto-join handles spontaneous RE_* discovery with zero location ops.
+                        if (!inActiveWindow) return
+                        if (stage != ConnStage.WIFI && now - lastPassiveScanReadMs < PASSIVE_SCAN_READ_MIN_GAP_MS) return
+                        lastPassiveScanReadMs = now
                         checkScanAndAutoConnect(appCtx)
                     }
                 }

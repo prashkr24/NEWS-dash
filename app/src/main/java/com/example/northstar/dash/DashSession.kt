@@ -44,8 +44,26 @@ class DashSession(private val scope: CoroutineScope) {
         // While streaming, the dash sends a frame-decoded ack (09 06/04 55) every frame. If those
         // STOP for this long the dash is gone (out of range / powered off) — but over UDP there's no
         // socket error, so without this watchdog the app streams into the void showing "connected".
-        private const val RX_WATCHDOG_MS = 6_000L
+        internal const val RX_WATCHDOG_MS = 6_000L
+        // Backstop if the dash entered STREAMING but never acked a single frame (e.g. bike turned
+        // off right after auth): without this, STREAMING + GPS + wake locks would run forever.
+        internal const val NO_FIRST_ACK_WATCHDOG_MS = 20_000L
         private const val HOSTNAME       = "WayDash"
+
+        /** Pure watchdog check for [launchStatusHeartbeat] (unit-testable). */
+        internal fun isRxWatchdogExpired(
+            nowMs: Long,
+            loggedFirstAck: Boolean,
+            lastRxMs: Long,
+            streamingStartedMs: Long,
+        ): Boolean {
+            if (loggedFirstAck) {
+                return lastRxMs > 0L && nowMs - lastRxMs > RX_WATCHDOG_MS
+            }
+            if (streamingStartedMs <= 0L) return false
+            val silentSince = if (lastRxMs > streamingStartedMs) lastRxMs else streamingStartedMs
+            return nowMs - silentSince > NO_FIRST_ACK_WATCHDOG_MS
+        }
 
         /** Pure decision helper for the auth-wait loop (unit-testable). */
         internal fun nextAuthAction(
@@ -76,6 +94,8 @@ class DashSession(private val scope: CoroutineScope) {
     @Volatile private var authRetries = 0
     // Wall-clock of the last packet received from the dash — fed to the RX watchdog.
     @Volatile private var lastRxMs = 0L
+    // Wall-clock when startStreaming() began — backstop if the dash never acks even one frame.
+    @Volatile private var streamingStartedMs = 0L
     // One-shot: the first time the dash reports it DECODED our video (09 06 55). If this never
     // appears in the ride log, the dash never accepted the stream — the likely "Timeout!" cause.
     @Volatile private var loggedFirstAck = false
@@ -193,6 +213,7 @@ class DashSession(private val scope: CoroutineScope) {
 
     fun startStreaming() {
         if (_state.value != DashState.READY) return
+        streamingStartedMs = System.currentTimeMillis()
         _state.value = DashState.STREAMING
         // Projection-on route card + faster keep-alive begin now
         launchProjectionHeartbeat()
@@ -219,6 +240,7 @@ class DashSession(private val scope: CoroutineScope) {
         sessionJob?.cancel(); sessionJob = null
         rxJob?.cancel(); projHbJob?.cancel(); routeCardJob?.cancel(); heartbeatJob?.cancel(); navInfoJob?.cancel(); mediaInfoJob?.cancel()
         navActive = false
+        streamingStartedMs = 0L
         socket?.let {
             runCatching { it.send(DashCommands.projectionStop()) }
             runCatching { it.send(DashCommands.projectionOff()) }
@@ -369,11 +391,15 @@ class DashSession(private val scope: CoroutineScope) {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    // Link dropped (EBADF/ENETUNREACH) — end the loop cleanly instead of
-                    // crashing the app; DashWifiManager handles reconnect.
+                    // Link dropped (EBADF/ENETUNREACH) — transition out of STREAMING/CONNECTING
+                    // cleanly so DashViewModel arms the give-up timer and stops GPS + encoder.
                     Log.w(TAG, "RX loop stopped — socket error: ${e.message}")
                     com.example.northstar.data.RideDiagnostics.log("error", "RX loop stopped — socket error: ${e.message}")
-                    onError?.invoke("Lost connection to dash")
+                    if (_state.value != DashState.IDLE && _state.value != DashState.ERROR) {
+                        fail("Lost connection to dash")
+                    } else {
+                        onError?.invoke("Lost connection to dash")
+                    }
                     break
                 } ?: continue
                 lastRxMs = System.currentTimeMillis()
@@ -492,15 +518,17 @@ class DashSession(private val scope: CoroutineScope) {
                 runCatching { sock.send(DashCommands.heartbeat()) }
                 // Keep the dash clock correct — it only shows what the phone feeds it.
                 if (n++ % 30 == 0) runCatching { sock.send(DashCommands.timeSync()) }
-                // RX watchdog: once the dash has acked at least one frame, a long silence means it
-                // dropped (out of range / off). UDP gives no error, so detect it here and fail the
-                // session instead of streaming into the void while the UI still says "connected".
-                if (_state.value == DashState.STREAMING && loggedFirstAck &&
-                    lastRxMs > 0L && System.currentTimeMillis() - lastRxMs > RX_WATCHDOG_MS
+                // RX watchdog: once streaming starts, a sustained silence (6s after first frame
+                // ack, or 20s if the dash never acked a frame) means it dropped (out of range / off).
+                // UDP gives no error, so detect it here and fail instead of running GPS + encoder forever.
+                val now = System.currentTimeMillis()
+                if (_state.value == DashState.STREAMING &&
+                    isRxWatchdogExpired(now, loggedFirstAck, lastRxMs, streamingStartedMs)
                 ) {
-                    val silent = (System.currentTimeMillis() - lastRxMs) / 1000
-                    Log.w(TAG, "RX watchdog: no dash packets for ${silent}s — link lost")
-                    com.example.northstar.data.RideDiagnostics.log("error", "RX watchdog: dash silent ${silent}s → link lost")
+                    val silentSince = if (lastRxMs > 0L) lastRxMs else streamingStartedMs
+                    val silent = ((now - silentSince) / 1000).coerceAtLeast(0L)
+                    Log.w(TAG, "RX watchdog: no dash packets for ${silent}s (acked=$loggedFirstAck) — link lost")
+                    com.example.northstar.data.RideDiagnostics.log("error", "RX watchdog: dash silent ${silent}s (acked=$loggedFirstAck) → link lost")
                     fail("Dash stopped responding — connection lost")
                     break
                 }
@@ -585,6 +613,8 @@ class DashSession(private val scope: CoroutineScope) {
         Log.e(TAG, "ERROR — $msg")
         com.example.northstar.data.RideDiagnostics.log("error", "session fail: $msg")
         rxJob?.cancel(); heartbeatJob?.cancel()
+        projHbJob?.cancel(); routeCardJob?.cancel(); navInfoJob?.cancel(); mediaInfoJob?.cancel()
+        streamingStartedMs = 0L
         socket?.close(); socket = null
         _state.value = DashState.ERROR
         onError?.invoke(msg)
