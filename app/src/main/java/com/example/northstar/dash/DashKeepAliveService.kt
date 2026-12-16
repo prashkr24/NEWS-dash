@@ -50,13 +50,11 @@ class DashKeepAliveService : Service() {
         @Volatile private var currentTitle = "WayDash — linking to Tripper Dash…"
         @Volatile private var currentText = "Connecting Wi-Fi & authenticating Dash"
 
-        // Process-level fallback locks: held directly whenever a Dash session is active so that
-        // even if Android 12–16 blocks startForegroundService() from a background callback (before
-        // the rider grants battery-optimization exemption), CPU, low-latency Wi-Fi, and screen-off
-        // UDP broadcast reception (MulticastLock / APF bypass for 192.168.1.255:2002) still work!
+        // Process-level locks: held only during an active Dash session (never while idle).
+        // MulticastLock is critical on primary STA so Qualcomm APF does not drop Tripper's
+        // 192.168.1.255:2002 UDP broadcast ACKs when the screen is OFF.
         private val fallbackLockSync = Any()
         private var fallbackWakeLock: PowerManager.WakeLock? = null
-        private var fallbackWifiLock: WifiManager.WifiLock? = null
         private var fallbackMulticastLock: WifiManager.MulticastLock? = null
 
         fun acquireSessionLocks(context: Context) {
@@ -72,24 +70,8 @@ class DashKeepAliveService : Service() {
                     }
                 }
                 runCatching {
-                    @Suppress("DEPRECATION")
                     val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                    if (fallbackWifiLock?.isHeld != true) {
-                        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                        } else {
-                            @Suppress("DEPRECATION")
-                            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                        }
-                        fallbackWifiLock = wm.createWifiLock(lockMode, "northstar:dash-session-wifi").apply {
-                            setReferenceCounted(false)
-                            acquire()
-                        }
-                    }
                     if (fallbackMulticastLock?.isHeld != true) {
-                        // CRITICAL for screen-off pocket connection: without MulticastLock, Android's
-                        // APF hardware packet filter drops incoming 192.168.1.255:2002 UDP broadcast
-                        // auth & frame-ack packets from the Tripper Dash whenever the screen is OFF!
                         fallbackMulticastLock = wm.createMulticastLock("northstar:dash-session-bcast").apply {
                             setReferenceCounted(false)
                             acquire()
@@ -102,10 +84,8 @@ class DashKeepAliveService : Service() {
         fun releaseSessionLocks() {
             synchronized(fallbackLockSync) {
                 runCatching { if (fallbackWakeLock?.isHeld == true) fallbackWakeLock?.release() }
-                runCatching { if (fallbackWifiLock?.isHeld == true) fallbackWifiLock?.release() }
                 runCatching { if (fallbackMulticastLock?.isHeld == true) fallbackMulticastLock?.release() }
                 fallbackWakeLock = null
-                fallbackWifiLock = null
                 fallbackMulticastLock = null
             }
         }
@@ -117,21 +97,62 @@ class DashKeepAliveService : Service() {
         ): Boolean {
             val appCtx = context.applicationContext
             wantRunning = true
-            acquireSessionLocks(appCtx)
             currentTitle = "WayDash — linking to Tripper Dash…"
             currentText = "Connecting Wi-Fi & authenticating Dash"
             val i = Intent(appCtx, DashKeepAliveService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_FROM_BG, fromBackground)
                 .putExtra(EXTRA_NEED_LOCATION, needLocation)
-            return runCatching {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(i)
                 else appCtx.startService(i)
+                acquireSessionLocks(appCtx)
                 true
-            }.getOrElse { e ->
-                Log.w(TAG, "Could not start DashKeepAliveService from current context (fallback locks active): ${e.message}")
-                postFallbackNotification(appCtx)
+            } catch (e: Exception) {
+                val isBgDenied = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    e is android.app.ForegroundServiceStartNotAllowedException) || e is SecurityException
+                Log.w(TAG, "startForegroundService denied/failed (bg=$fromBackground, denied=$isBgDenied): ${e.message}")
+                wantRunning = false
+                releaseSessionLocks()
+                if (fromBackground && isBgDenied) {
+                    postRideRecoveryNotification(appCtx)
+                }
                 false
+            }
+        }
+
+        /**
+         * Posts a tappable recovery notification when Android 17 blocks background FGS creation
+         * (e.g., before Wi-Fi Companion association is granted). Tapping launches [RideConnectActivity]
+         * with full foreground & While-In-Use (WIU) eligibility. Respects POST_NOTIFICATIONS.
+         */
+        private fun postRideRecoveryNotification(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) return
+            runCatching {
+                ensureChannelStatic(context)
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                val ridePi = PendingIntent.getActivity(
+                    context,
+                    4791,
+                    Intent(context, RideConnectActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    Notification.Builder(context, CHANNEL_ID)
+                else
+                    @Suppress("DEPRECATION") Notification.Builder(context)
+                val notif = builder
+                    .setContentTitle("Tripper Dash Wi‑Fi Detected")
+                    .setContentText("Tap to start WayDash ride & GPS projection")
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setAutoCancel(true)
+                    .setContentIntent(ridePi)
+                    .build()
+                nm.notify(NOTIF_ID + 1, notif)
             }
         }
 
@@ -165,8 +186,6 @@ class DashKeepAliveService : Service() {
                     val nm = svc.getSystemService(NotificationManager::class.java)
                     nm.notify(NOTIF_ID, buildNotificationStatic(svc))
                 }
-            } else {
-                postFallbackNotification(context.applicationContext)
             }
         }
 
@@ -378,18 +397,9 @@ class DashKeepAliveService : Service() {
             acquire(3 * 60 * 60 * 1000L)
         }
 
-        @Suppress("DEPRECATION")
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
-        wifiLock = wm.createWifiLock(lockMode, "northstar:dash").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
+        // Keep MulticastLock held during active streaming so Qualcomm APF on primary STA does not
+        // drop Tripper Dash 192.168.1.255:2002 UDP broadcast ACKs while the screen is OFF.
         multicastLock = runCatching {
             wm.createMulticastLock("northstar:dash-bcast").apply {
                 setReferenceCounted(false)
@@ -400,10 +410,8 @@ class DashKeepAliveService : Service() {
 
     private fun releaseLocks() {
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
         wakeLock = null
-        wifiLock = null
         multicastLock = null
     }
 

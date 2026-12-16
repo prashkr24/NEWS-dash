@@ -15,6 +15,30 @@ object DashPrefs {
     private const val KEY_UI_VERSION = "ui_version"
     private const val KEY_UNITS_KM = "units_km"
     private const val KEY_WIFI_SAVED_SSID = "wifi_saved_ssid"
+    private const val KEY_AUTO_CONNECT_MODE = "auto_connect_mode"
+    private const val KEY_WIFI_PI_SEQ = "wifi_pi_seq"
+    private const val KEY_ACTIVE_WIFI_PI_SEQ = "active_wifi_pi_seq"
+    private const val KEY_SUGGESTION_REV = "suggestion_rev"
+    private const val KEY_BG_FAILURE_COUNT = "bg_failure_count"
+    private const val KEY_BG_COOLDOWN_UNTIL_MS = "bg_cooldown_until_ms"
+    private const val KEY_MANUAL_DISCONNECT_MS = "manual_disconnect_ms"
+
+    /**
+     * Operating mode for wireless auto-connect:
+     *  • [BATTERY_SAVER]: Zero background demand, jobs, or BLE; explicit Ride Tile / Connect only.
+     *  • [AUTOMATIC]: Untrusted Wi-Fi suggestion + outdoor-only active PendingIntent demand.
+     *  • [EXPERIMENTAL_BLE]: Same as [AUTOMATIC] plus outdoor-only JioTag/Find Hub `0xFEAA` BLE hint.
+     */
+    enum class AutoConnectMode(val id: String) {
+        BATTERY_SAVER("battery_saver"),
+        AUTOMATIC("automatic"),
+        EXPERIMENTAL_BLE("experimental_ble");
+
+        companion object {
+            fun fromId(id: String?): AutoConnectMode =
+                entries.firstOrNull { it.id == id } ?: AUTOMATIC
+        }
+    }
 
     private const val ZOOM_MIN = 11
     private const val ZOOM_MAX = 20
@@ -47,14 +71,30 @@ object DashPrefs {
     }
 
     /**
-     * Wireless Android-Auto style background auto-connect: automatically detects the bike's
-     * RE_* Wi-Fi hotspot in the background and starts streaming without needing to open the app.
+     * Wireless Android-Auto style background auto-connect: true whenever mode is not [AutoConnectMode.BATTERY_SAVER].
      */
     fun wirelessAutoConnect(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_WIRELESS_AA, true)
+        autoConnectMode(context) != AutoConnectMode.BATTERY_SAVER
 
     fun setWirelessAutoConnect(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean(KEY_WIRELESS_AA, on).apply()
+        val current = autoConnectMode(context)
+        val next = if (!on) AutoConnectMode.BATTERY_SAVER
+        else if (current == AutoConnectMode.BATTERY_SAVER) AutoConnectMode.AUTOMATIC else current
+        setAutoConnectMode(context, next)
+    }
+
+    fun autoConnectMode(context: Context): AutoConnectMode {
+        val p = prefs(context)
+        val stored = p.getString(KEY_AUTO_CONNECT_MODE, null)
+        if (stored != null) return AutoConnectMode.fromId(stored)
+        return if (p.getBoolean(KEY_WIRELESS_AA, true)) AutoConnectMode.AUTOMATIC else AutoConnectMode.BATTERY_SAVER
+    }
+
+    fun setAutoConnectMode(context: Context, mode: AutoConnectMode) {
+        prefs(context).edit()
+            .putString(KEY_AUTO_CONNECT_MODE, mode.id)
+            .putBoolean(KEY_WIRELESS_AA, mode != AutoConnectMode.BATTERY_SAVER)
+            .apply()
     }
 
     /** UI version: 2 = WayDash v2 (Modern Search-First Cockpit), 1 = Classic v1 UI. */
@@ -73,12 +113,6 @@ object DashPrefs {
         prefs(context).edit().putBoolean(KEY_UNITS_KM, km).apply()
     }
 
-    private const val KEY_WELCOME_NAME = "welcome_rider_name"
-    private const val KEY_WELCOME_ANIM = "welcome_anim_enabled"
-    private const val KEY_HANDSHAKE_NAME = "handshake_device_name"
-    const val DEFAULT_WELCOME_NAME = "Prashant"
-    const val DEFAULT_HANDSHAKE_NAME = "WayDash"
-
     /** SSID saved to Android's OS Saved Wi-Fi list via ACTION_WIFI_ADD_NETWORKS (empty if not yet saved). */
     fun wifiSavedSsid(context: Context): String =
         prefs(context).getString(KEY_WIFI_SAVED_SSID, "") ?: ""
@@ -87,47 +121,52 @@ object DashPrefs {
         prefs(context).edit().putString(KEY_WIFI_SAVED_SSID, ssid.trim()).apply()
     }
 
-    /** Custom rider name or greeting shown on the Tripper Dash welcome animation when connected. */
-    fun welcomeName(context: Context): String =
-        (prefs(context).getString(KEY_WELCOME_NAME, DEFAULT_WELCOME_NAME) ?: DEFAULT_WELCOME_NAME)
-            .trim()
-            .ifBlank { DEFAULT_WELCOME_NAME }
-
-    fun setWelcomeName(context: Context, name: String) {
-        prefs(context).edit().putString(KEY_WELCOME_NAME, name.trim()).apply()
+    /** Persisted monotonically increasing sequence for PendingIntent Wi-Fi demand registrations. */
+    fun nextWifiPendingIntentSeq(context: Context): Int {
+        val p = prefs(context)
+        val next = p.getInt(KEY_WIFI_PI_SEQ, 0) + 1
+        p.edit().putInt(KEY_WIFI_PI_SEQ, next).apply()
+        return next
     }
 
-    /** Whether to play the animated welcome card on the Tripper Dash when a session begins. */
-    fun welcomeAnimEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_WELCOME_ANIM, true)
+    /** Currently active registered PendingIntent sequence (0 if none registered). */
+    fun activeWifiPendingIntentSeq(context: Context): Int =
+        prefs(context).getInt(KEY_ACTIVE_WIFI_PI_SEQ, 0)
 
-    fun setWelcomeAnimEnabled(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean(KEY_WELCOME_ANIM, on).apply()
+    fun setActiveWifiPendingIntentSeq(context: Context, seq: Int) {
+        prefs(context).edit().putInt(KEY_ACTIVE_WIFI_PI_SEQ, seq).apply()
     }
 
-    /**
-     * Device/rider label sent in K1G `hostnameAnnounce` (`06 0B`), which the cluster firmware
-     * displays on its ~1s black handshake screen (`"You're connected to <X>"`).
-     */
-    fun handshakeName(context: Context): String =
-        (prefs(context).getString(KEY_HANDSHAKE_NAME, DEFAULT_HANDSHAKE_NAME) ?: DEFAULT_HANDSHAKE_NAME)
-            .trim()
-            .ifBlank { DEFAULT_HANDSHAKE_NAME }
+    /** Opaque revision counter bumped when SSID/password changes (avoids storing passwords in signatures). */
+    fun suggestionRevision(context: Context): Int =
+        prefs(context).getInt(KEY_SUGGESTION_REV, 1)
 
-    fun setHandshakeName(context: Context, name: String) {
-        prefs(context).edit().putString(KEY_HANDSHAKE_NAME, name.trim()).apply()
+    fun bumpSuggestionRevision(context: Context): Int {
+        val next = suggestionRevision(context) + 1
+        prefs(context).edit().putInt(KEY_SUGGESTION_REV, next).apply()
+        return next
     }
 
-    /** Formats e.g. `"Prashant"` → `"Welcome Prashant"` without double-prefixing `"Welcome ..."`. */
-    fun formatWelcomeTitle(raw: String): String {
-        val clean = raw.trim().ifBlank { DEFAULT_WELCOME_NAME }
-        val lower = clean.lowercase()
-        val hasGreetingPrefix = lower.startsWith("welcome") ||
-            lower.startsWith("hey ") ||
-            lower.startsWith("hi ") ||
-            lower.startsWith("hello") ||
-            lower.startsWith("namaste") ||
-            lower.startsWith("good ")
-        return if (hasGreetingPrefix) clean else "Welcome $clean"
+    /** Persisted background auth failure count + cooldown so reconnect loops never survive process death. */
+    fun bgFailureCount(context: Context): Int = prefs(context).getInt(KEY_BG_FAILURE_COUNT, 0)
+    fun bgCooldownUntilMs(context: Context): Long = prefs(context).getLong(KEY_BG_COOLDOWN_UNTIL_MS, 0L)
+    fun manualDisconnectMs(context: Context): Long = prefs(context).getLong(KEY_MANUAL_DISCONNECT_MS, 0L)
+
+    fun recordBgFailure(context: Context, count: Int, cooldownUntilMs: Long) {
+        prefs(context).edit()
+            .putInt(KEY_BG_FAILURE_COUNT, count)
+            .putLong(KEY_BG_COOLDOWN_UNTIL_MS, cooldownUntilMs)
+            .apply()
+    }
+
+    fun clearBgFailures(context: Context) {
+        prefs(context).edit()
+            .putInt(KEY_BG_FAILURE_COUNT, 0)
+            .putLong(KEY_BG_COOLDOWN_UNTIL_MS, 0L)
+            .apply()
+    }
+
+    fun setManualDisconnectMs(context: Context, timestampMs: Long) {
+        prefs(context).edit().putLong(KEY_MANUAL_DISCONNECT_MS, timestampMs).apply()
     }
 }

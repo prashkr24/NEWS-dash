@@ -53,19 +53,21 @@ fun SettingsScreen(
     val dashUi by dashVm.ui.collectAsState()
 
     var autoConnect by remember { mutableStateOf(com.example.northstar.data.DashPrefs.autoConnect(ctx)) }
+    var autoConnectMode by remember { mutableStateOf(com.example.northstar.data.DashPrefs.autoConnectMode(ctx)) }
     var wirelessAuto by remember { mutableStateOf(com.example.northstar.data.DashPrefs.wirelessAutoConnect(ctx)) }
     var unitsKm by remember { mutableStateOf(com.example.northstar.data.DashPrefs.unitsKm(ctx)) }
     var showWifiConfigModal by remember { mutableStateOf(false) }
     var ssidInput by remember(dashUi.ssid) { mutableStateOf(dashUi.ssid) }
     var passInput by remember(dashUi.wifiPassword) { mutableStateOf(dashUi.wifiPassword) }
-
-    var welcomeName by remember { mutableStateOf(com.example.northstar.data.DashPrefs.welcomeName(ctx)) }
-    var welcomeAnim by remember { mutableStateOf(com.example.northstar.data.DashPrefs.welcomeAnimEnabled(ctx)) }
-    var handshakeName by remember { mutableStateOf(com.example.northstar.data.DashPrefs.handshakeName(ctx)) }
-    var showWelcomeModal by remember { mutableStateOf(false) }
-    var welcomeNameInput by remember { mutableStateOf(welcomeName) }
-    var welcomeAnimInput by remember { mutableStateOf(welcomeAnim) }
-    var handshakeNameInput by remember { mutableStateOf(handshakeName) }
+    var wifiSavedSsid by remember {
+        mutableStateOf(com.example.northstar.data.DashPrefs.wifiSavedSsid(ctx))
+    }
+    var showResetWifiModal by remember { mutableStateOf(false) }
+    var suggestionApprovalStatus by remember { mutableIntStateOf(-1) }
+    var wifiCompanionAssociated by remember {
+        mutableStateOf(com.example.northstar.dash.DashWifiCompanionHelper.isAssociated(ctx))
+    }
+    var wifiCompanionStatusMsg by remember { mutableStateOf<String?>(null) }
 
     val voiceManager = remember { com.example.northstar.dash.nav.VoiceManager.get(ctx) }
     val voiceMode by voiceManager.mode.collectAsState()
@@ -143,17 +145,11 @@ fun SettingsScreen(
         var batteryUnrestricted by remember {
             mutableStateOf(com.example.northstar.util.DeviceReadiness.isIgnoringBatteryOptimizations(ctx))
         }
-        var btPermOk by remember {
-            mutableStateOf(com.example.northstar.util.DeviceReadiness.hasBluetoothIgnitionPermissions(ctx))
-        }
         var bgLocOk by remember {
             mutableStateOf(com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(ctx))
         }
         var wifiScanAlwaysOk by remember {
             mutableStateOf(com.example.northstar.util.DeviceReadiness.isWifiScanAlwaysAvailable(ctx))
-        }
-        var wifiSavedSsid by remember {
-            mutableStateOf(com.example.northstar.data.DashPrefs.wifiSavedSsid(ctx))
         }
         var mediaGranted by remember { mutableStateOf(com.example.northstar.media.MediaInfoProvider.isAccessGranted(ctx)) }
 
@@ -161,12 +157,6 @@ fun SettingsScreen(
             ActivityResultContracts.StartActivityForResult()
         ) {
             batteryUnrestricted = com.example.northstar.util.DeviceReadiness.isIgnoringBatteryOptimizations(ctx)
-        }
-        val btPermSettingsLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestMultiplePermissions()
-        ) {
-            btPermOk = com.example.northstar.util.DeviceReadiness.hasBluetoothIgnitionPermissions(ctx)
-            com.example.northstar.dash.FastReconnectManager.sync(ctx)
         }
         val bgLocSettingsLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -180,37 +170,51 @@ fun SettingsScreen(
             wifiScanAlwaysOk = com.example.northstar.util.DeviceReadiness.isWifiScanAlwaysAvailable(ctx)
             com.example.northstar.dash.FastReconnectManager.sync(ctx)
         }
-        val saveSystemWifiLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { res ->
-            if (res.resultCode == android.app.Activity.RESULT_OK && dashUi.ssid.isNotBlank()) {
-                com.example.northstar.data.DashPrefs.setWifiSavedSsid(ctx, dashUi.ssid)
-                wifiSavedSsid = dashUi.ssid
-            }
+
+        val wifiCompanionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) {
+            wifiCompanionAssociated = com.example.northstar.dash.DashWifiCompanionHelper.isAssociated(ctx)
+            wifiCompanionStatusMsg = if (wifiCompanionAssociated) null else "Make sure ${dashUi.ssid.ifBlank { "RE_*" }} is ON nearby & try again"
+            com.example.northstar.dash.FastReconnectManager.sync(ctx)
         }
 
         DisposableEffect(lifecycleOwner) {
             val obs = LifecycleEventObserver { _, e ->
                 if (e == Lifecycle.Event.ON_RESUME) {
                     batteryUnrestricted = com.example.northstar.util.DeviceReadiness.isIgnoringBatteryOptimizations(ctx)
-                    btPermOk = com.example.northstar.util.DeviceReadiness.hasBluetoothIgnitionPermissions(ctx)
                     bgLocOk = com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(ctx)
                     wifiScanAlwaysOk = com.example.northstar.util.DeviceReadiness.isWifiScanAlwaysAvailable(ctx)
                     wifiSavedSsid = com.example.northstar.data.DashPrefs.wifiSavedSsid(ctx)
+                    wifiCompanionAssociated = com.example.northstar.dash.DashWifiCompanionHelper.isAssociated(ctx)
                     mediaGranted = com.example.northstar.media.MediaInfoProvider.isAccessGranted(ctx)
-                    // Re-sync background Wi-Fi & BLE watcher once permissions / notification access change
                     com.example.northstar.dash.FastReconnectManager.sync(ctx)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(obs)
-            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+            val approvalListener = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                val wm = ctx.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE)
+                    as? android.net.wifi.WifiManager
+                val l = android.net.wifi.WifiManager.SuggestionUserApprovalStatusListener { st ->
+                    suggestionApprovalStatus = st
+                }
+                runCatching { wm?.addSuggestionUserApprovalStatusListener(ctx.mainExecutor, l) }
+                wm to l
+            } else null
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(obs)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && approvalListener != null) {
+                    runCatching { approvalListener.first?.removeSuggestionUserApprovalStatusListener(approvalListener.second) }
+                }
+            }
         }
 
-        val pocketReady = batteryUnrestricted && btPermOk && bgLocOk && wifiScanAlwaysOk
+        val pocketReady = batteryUnrestricted && bgLocOk && wifiScanAlwaysOk
         val isNothingPhone = remember { com.example.northstar.util.DeviceReadiness.isNothingDevice() }
-        val canSaveSystemWifi = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
-            dashUi.ssid.isNotBlank()
-        val isSavedToSystemWifi = canSaveSystemWifi && wifiSavedSsid == dashUi.ssid
+        val approvalLabel = com.example.northstar.dash.FastReconnectManager.suggestionApprovalLabel(suggestionApprovalStatus)
+        val approvalOk = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+            suggestionApprovalStatus == android.net.wifi.WifiManager.STATUS_SUGGESTION_APPROVAL_APPROVED_BY_USER ||
+            suggestionApprovalStatus == android.net.wifi.WifiManager.STATUS_SUGGESTION_APPROVAL_APPROVED_BY_CARRIER_PRIVILEGE
 
         NorthstarCard(modifier = Modifier.fillMaxWidth(), padding = 6.dp) {
             SettingRow(
@@ -230,26 +234,120 @@ fun SettingsScreen(
                 },
             )
             NorthstarDivider(Modifier.padding(horizontal = 6.dp))
-            SettingRow(
-                NorthstarIcons.Zap,
-                "Wireless Auto-Connect (Pocket)",
-                "Android Auto style · wakes on ignition & streams with screen off",
-                control = {
-                    NorthstarToggle(wirelessAuto) {
-                        wirelessAuto = it
-                        com.example.northstar.data.DashPrefs.setWirelessAutoConnect(ctx, it)
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Text(
+                    "Pocket Auto-Connect Mode",
+                    color = TextHi,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(6.dp))
+                NorthstarSegmented(
+                    options = listOf("Battery Saver", "Automatic", "Exp. BLE"),
+                    selected = when (autoConnectMode) {
+                        com.example.northstar.data.DashPrefs.AutoConnectMode.BATTERY_SAVER -> "Battery Saver"
+                        com.example.northstar.data.DashPrefs.AutoConnectMode.AUTOMATIC -> "Automatic"
+                        com.example.northstar.data.DashPrefs.AutoConnectMode.EXPERIMENTAL_BLE -> "Exp. BLE"
+                    },
+                    onSelect = { picked ->
+                        val next = when (picked) {
+                            "Battery Saver" -> com.example.northstar.data.DashPrefs.AutoConnectMode.BATTERY_SAVER
+                            "Exp. BLE" -> com.example.northstar.data.DashPrefs.AutoConnectMode.EXPERIMENTAL_BLE
+                            else -> com.example.northstar.data.DashPrefs.AutoConnectMode.AUTOMATIC
+                        }
+                        autoConnectMode = next
+                        wirelessAuto = next != com.example.northstar.data.DashPrefs.AutoConnectMode.BATTERY_SAVER
+                        com.example.northstar.data.DashPrefs.setAutoConnectMode(ctx, next)
                         com.example.northstar.dash.FastReconnectManager.sync(ctx, forceReset = true)
-                    }
-                },
-            )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    when (autoConnectMode) {
+                        com.example.northstar.data.DashPrefs.AutoConnectMode.BATTERY_SAVER ->
+                            "Manual / Quick Settings Ride Tile only · zero background Wi‑Fi demand."
+                        com.example.northstar.data.DashPrefs.AutoConnectMode.AUTOMATIC ->
+                            "Untrusted RE_* suggestion + outdoor-only OS Wi‑Fi demand (0% drain on Home Wi‑Fi)."
+                        com.example.northstar.data.DashPrefs.AutoConnectMode.EXPERIMENTAL_BLE ->
+                            "Automatic + outdoor JioTag 2 / Find Hub (0xFEAA, ≥ -75 dBm) proximity hint."
+                    },
+                    color = TextLo,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            if (wirelessAuto && dashUi.ssid.isNotBlank() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                NorthstarDivider(Modifier.padding(horizontal = 6.dp))
+                SettingRow(
+                    NorthstarIcons.Wifi,
+                    "Android Wi‑Fi Suggestion Approval",
+                    sub = if (approvalOk) "$approvalLabel · OS may auto-join ${dashUi.ssid} outdoors"
+                    else "$approvalLabel · Tap to review Android Wi‑Fi control permissions",
+                    control = {
+                        NorthstarChip(
+                            if (approvalOk) "Approved" else "Check",
+                            if (approvalOk) ChipTone.Gold else ChipTone.Warn,
+                            dot = true,
+                        )
+                    },
+                    onClick = if (approvalOk) null else {
+                        {
+                            runCatching {
+                                ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+                            }
+                        }
+                    },
+                )
+            }
+            if (wirelessAuto && com.example.northstar.dash.DashWifiCompanionHelper.isSupported(ctx)) {
+                NorthstarDivider(Modifier.padding(horizontal = 6.dp))
+                SettingRow(
+                    NorthstarIcons.Zap,
+                    "Background Auto-Start (Wi‑Fi Companion)",
+                    sub = wifiCompanionStatusMsg ?: if (wifiCompanionAssociated) {
+                        "Authorized · Android 17 allows background Dash service start (no Bluetooth)"
+                    } else if (dashUi.ssid.isNotBlank()) {
+                        "One-time Wi‑Fi pairing while ${dashUi.ssid} is ON so Android 17 allows pocket auto-start"
+                    } else {
+                        "Connect to your RE_* Dash once first, then tap while bike ignition is ON"
+                    },
+                    control = {
+                        NorthstarChip(
+                            if (wifiCompanionAssociated) "Armed" else "Authorize",
+                            if (wifiCompanionAssociated) ChipTone.Gold else ChipTone.Neutral,
+                            dot = wifiCompanionAssociated,
+                        )
+                    },
+                    onClick = {
+                        wifiCompanionStatusMsg = null
+                        com.example.northstar.dash.DashWifiCompanionHelper.associateWifiDash(
+                            context = ctx,
+                            pairedSsid = dashUi.ssid,
+                            onIntentSender = { sender ->
+                                runCatching {
+                                    wifiCompanionLauncher.launch(
+                                        androidx.activity.result.IntentSenderRequest.Builder(sender).build()
+                                    )
+                                }
+                            },
+                            onAssociated = {
+                                wifiCompanionAssociated = com.example.northstar.dash.DashWifiCompanionHelper.isAssociated(ctx)
+                                wifiCompanionStatusMsg = null
+                            },
+                            onFailure = { msg ->
+                                wifiCompanionStatusMsg = msg
+                            },
+                        )
+                    },
+                )
+            }
             NorthstarDivider(Modifier.padding(horizontal = 6.dp))
             SettingRow(
-                NorthstarIcons.Bt,
+                NorthstarIcons.Wifi,
                 "Screen-Off Pocket Readiness",
                 sub = when {
-                    pocketReady -> "Ready · Unrestricted battery, BT/motion wake, Wi‑Fi scan & GPS active"
+                    pocketReady -> "Ready · Unrestricted battery, RE_* Wi‑Fi auto-wake, scan & GPS active"
                     !batteryUnrestricted -> "Tap to set Battery to Unrestricted (stops OS pocket freeze)"
-                    !btPermOk -> "Tap to allow Nearby Devices (wakes Wi‑Fi when bike BT links)"
                     !bgLocOk -> "Tap to set Location to 'Allow all the time' for closed-app link"
                     else -> "Tap to enable background Wi‑Fi scanning for deep-pocket wakeups"
                 },
@@ -267,14 +365,6 @@ fun SettingsScreen(
                                 batteryExemptLauncher.launch(com.example.northstar.util.DeviceReadiness.batteryExemptionIntent(ctx))
                             }.onFailure {
                                 runCatching { ctx.startActivity(com.example.northstar.util.DeviceReadiness.appSettingsIntent(ctx)) }
-                            }
-                            !btPermOk && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S -> {
-                                btPermSettingsLauncher.launch(
-                                    arrayOf(
-                                        android.Manifest.permission.BLUETOOTH_CONNECT,
-                                        android.Manifest.permission.BLUETOOTH_SCAN,
-                                    )
-                                )
                             }
                             !bgLocOk && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q -> {
                                 val hasFine = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -311,27 +401,23 @@ fun SettingsScreen(
                     },
                 )
             }
-            if (canSaveSystemWifi) {
-                NorthstarDivider(Modifier.padding(horizontal = 6.dp))
-                SettingRow(
-                    NorthstarIcons.Wifi,
-                    "Save ${dashUi.ssid} to System Wi‑Fi",
-                    if (isSavedToSystemWifi) "Saved · keep 'Auto‑connect' ON & choose 'Stay connected' on no-internet prompt"
-                    else "Tap to add ${dashUi.ssid} to Android Saved Networks for instant pocket auto-join",
-                    control = {
-                        NorthstarChip(
-                            if (isSavedToSystemWifi) "Saved" else "Save",
-                            if (isSavedToSystemWifi) ChipTone.Gold else ChipTone.Neutral,
-                            dot = isSavedToSystemWifi,
-                        )
-                    },
-                    onClick = {
-                        com.example.northstar.dash.FastReconnectManager.createSystemSaveWifiIntent(ctx)?.let { intent ->
-                            runCatching { saveSystemWifiLauncher.launch(intent) }
-                        }
-                    },
-                )
-            }
+            NorthstarDivider(Modifier.padding(horizontal = 6.dp))
+            SettingRow(
+                NorthstarIcons.Sync,
+                "Reset WayDash Pairing",
+                sub = when {
+                    wifiSavedSsid.isNotBlank() ->
+                        "Clears paired RE_*, suggestions, companion & helps forget $wifiSavedSsid"
+                    dashUi.ssid.isNotBlank() ->
+                        "Clears paired ${dashUi.ssid}, Android suggestions, companion & cooldowns"
+                    else ->
+                        "Clears saved RE_* Wi‑Fi config, suggestions, companion & cooldowns"
+                },
+                control = {
+                    NorthstarChip("Reset", ChipTone.Warn)
+                },
+                onClick = { showResetWifiModal = true },
+            )
             NorthstarDivider(Modifier.padding(horizontal = 6.dp))
             SettingRow(
                 NorthstarIcons.Sync,
@@ -346,25 +432,9 @@ fun SettingsScreen(
             )
             NorthstarDivider(Modifier.padding(horizontal = 6.dp))
             SettingRow(
-                NorthstarIcons.Dash,
-                "Dash Welcome Greeting",
-                if (welcomeAnim) "Animated '${com.example.northstar.data.DashPrefs.formatWelcomeTitle(welcomeName)}' · Tap to customize"
-                else "Banner off · Handshake '${handshakeName}' · Tap to customize",
-                control = {
-                    Icon(NorthstarIcons.ChevronRight, null, tint = TextLo, modifier = Modifier.size(18.dp))
-                },
-                onClick = {
-                    welcomeNameInput = welcomeName
-                    welcomeAnimInput = welcomeAnim
-                    handshakeNameInput = handshakeName
-                    showWelcomeModal = true
-                },
-            )
-            NorthstarDivider(Modifier.padding(horizontal = 6.dp))
-            SettingRow(
                 NorthstarIcons.Gear,
                 "Dash Wi‑Fi SSID & Password",
-                if (dashUi.ssid.isNotBlank()) "Paired: ${dashUi.ssid} · Tap to edit or forget"
+                if (dashUi.ssid.isNotBlank()) "Paired: ${dashUi.ssid} · Tap to edit or reset"
                 else "Auto-discovering RE_* prefix · Tap to configure",
                 control = {
                     Icon(NorthstarIcons.ChevronRight, null, tint = TextLo, modifier = Modifier.size(18.dp))
@@ -554,18 +624,18 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    if (dashUi.ssid.isNotBlank()) {
-                        NorthstarBtn(
-                            "Forget Paired Dash (Rediscover RE_*)",
-                            onClick = {
-                                dashVm.forgetDash()
-                                ssidInput = ""
-                                showWifiConfigModal = false
-                            },
-                            variant = BtnVariant.Ghost,
-                            size = BtnSize.Sm,
-                        )
-                    }
+                    NorthstarBtn(
+                        "Reset All Saved Wi‑Fi & Rediscover RE_*",
+                        onClick = {
+                            dashVm.resetAllWifiSavedState()
+                            wifiSavedSsid = ""
+                            ssidInput = ""
+                            passInput = "12345678"
+                            showWifiConfigModal = false
+                        },
+                        variant = BtnVariant.Ghost,
+                        size = BtnSize.Sm,
+                    )
                 }
             },
             confirmButton = {
@@ -591,88 +661,52 @@ fun SettingsScreen(
         )
     }
 
-    if (showWelcomeModal) {
-        val previewBanner = com.example.northstar.data.DashPrefs.formatWelcomeTitle(welcomeNameInput)
-        val previewHandshake = handshakeNameInput.trim().ifBlank { com.example.northstar.data.DashPrefs.DEFAULT_HANDSHAKE_NAME }
+    if (showResetWifiModal) {
+        val knownSsid = wifiSavedSsid.ifBlank { dashUi.ssid }.ifBlank { "RE_*" }
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { showWelcomeModal = false },
+            onDismissRequest = { showResetWifiModal = false },
             containerColor = Surf1,
-            title = { Text("Dash Welcome Greeting", color = TextHi, fontWeight = FontWeight.Bold) },
+            title = { Text("Reset WayDash Pairing", color = TextHi, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                            Text("Animated Welcome Banner", color = TextHi, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "Plays '$previewBanner' with gold sweep animation when map opens",
-                                color = TextLo, fontSize = 11.5.sp,
-                            )
-                        }
-                        NorthstarToggle(welcomeAnimInput) { welcomeAnimInput = it }
-                    }
-                    Column {
-                        Text("RIDER NAME OR GREETING", color = TextLo, fontSize = 11.sp, fontFamily = GeistMonoFamily)
-                        Spacer(Modifier.height(4.dp))
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Surf2)
-                                .border(1.dp, Line2, RoundedCornerShape(10.dp))
-                                .padding(11.dp),
-                        ) {
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = welcomeNameInput,
-                                onValueChange = { welcomeNameInput = it },
-                                textStyle = androidx.compose.ui.text.TextStyle(color = TextHi, fontSize = 14.sp, fontFamily = GeistMonoFamily),
-                                cursorBrush = androidx.compose.ui.graphics.SolidColor(BravaBright),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
-                    Column {
-                        Text("HANDSHAKE LABEL (\"You're connected to …\")", color = TextLo, fontSize = 11.sp, fontFamily = GeistMonoFamily)
-                        Spacer(Modifier.height(4.dp))
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Surf2)
-                                .border(1.dp, Line2, RoundedCornerShape(10.dp))
-                                .padding(11.dp),
-                        ) {
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = handshakeNameInput,
-                                onValueChange = { handshakeNameInput = it },
-                                textStyle = androidx.compose.ui.text.TextStyle(color = TextHi, fontSize = 14.sp, fontFamily = GeistMonoFamily),
-                                cursorBrush = androidx.compose.ui.graphics.SolidColor(BravaBright),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        Text(
-                            "Royal Enfield's 1s black handshake screen shows: \"You're connected to $previewHandshake\"",
-                            color = TextLo, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Clears WayDash's saved SSID, password (back to 12345678), Android OS Wi‑Fi suggestions, Wi‑Fi Companion association, pending requests, and failure cooldowns so it pairs fresh.",
+                        color = TextLo, fontSize = 12.5.sp,
+                    )
+                    Text(
+                        "Important: if $knownSsid is saved in Android's Saved Wi‑Fi networks, Android blocks background auto-join as 'No internet'. Tap 'Reset & Open System Wi‑Fi', find $knownSsid, and tap Forget.",
+                        color = BravaBright, fontSize = 12.sp,
+                    )
+                    NorthstarBtn(
+                        "Reset App Pairing Only",
+                        onClick = {
+                            dashVm.resetAllWifiSavedState()
+                            wifiSavedSsid = ""
+                            wifiCompanionAssociated = false
+                            wifiCompanionStatusMsg = null
+                            ssidInput = ""
+                            passInput = "12345678"
+                            showResetWifiModal = false
+                        },
+                        variant = BtnVariant.Ghost,
+                        size = BtnSize.Sm,
+                    )
                 }
             },
             confirmButton = {
                 NorthstarBtn(
-                    "Save",
+                    "Reset & Open System Wi‑Fi",
                     onClick = {
-                        val savedWelcome = welcomeNameInput.trim().ifBlank { com.example.northstar.data.DashPrefs.DEFAULT_WELCOME_NAME }
-                        val savedHandshake = handshakeNameInput.trim().ifBlank { com.example.northstar.data.DashPrefs.DEFAULT_HANDSHAKE_NAME }
-                        com.example.northstar.data.DashPrefs.setWelcomeName(ctx, savedWelcome)
-                        com.example.northstar.data.DashPrefs.setWelcomeAnimEnabled(ctx, welcomeAnimInput)
-                        com.example.northstar.data.DashPrefs.setHandshakeName(ctx, savedHandshake)
-                        welcomeName = savedWelcome
-                        welcomeAnim = welcomeAnimInput
-                        handshakeName = savedHandshake
-                        dashVm.refreshGreetingPrefs(replayIfStreaming = true)
-                        showWelcomeModal = false
+                        dashVm.resetAllWifiSavedState()
+                        wifiSavedSsid = ""
+                        wifiCompanionAssociated = false
+                        wifiCompanionStatusMsg = null
+                        ssidInput = ""
+                        passInput = "12345678"
+                        showResetWifiModal = false
+                        runCatching {
+                            ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+                        }
                     },
                     variant = BtnVariant.Primary,
                     size = BtnSize.Sm,
@@ -681,7 +715,7 @@ fun SettingsScreen(
             dismissButton = {
                 NorthstarBtn(
                     "Cancel",
-                    onClick = { showWelcomeModal = false },
+                    onClick = { showResetWifiModal = false },
                     variant = BtnVariant.Ghost,
                     size = BtnSize.Sm,
                 )

@@ -66,48 +66,73 @@ import java.util.concurrent.atomic.AtomicInteger
 object FastReconnectManager {
     private const val TAG = "FastReconnectMgr"
     private const val UNKNOWN_SSID = "<unknown ssid>"
+    /**
+     * 4-state connectivity model preventing PendingIntent wakeup loops:
+     *  • [INDOOR_QUIET]: Healthy trusted internet Wi-Fi (home/office) → zero broad demand, zero BLE/motion.
+     *  • [WIFI_OCCUPIED]: Any unrelated/unresolved Wi-Fi (including Home Wi-Fi before VALIDATED,
+     *    captive portals, or unrelated offline APs) → broad requestNetwork(PI) MUST stay disabled!
+     *  • [OUTDOOR_ARMED]: Wi-Fi enabled & confirmed disconnected → broad untrusted requestNetwork(PI) armed.
+     *  • [DASH_SESSION]: Candidate handoff or authenticated ride → session-owned hold lease.
+     */
+    enum class ConnectivityState {
+        INDOOR_QUIET,
+        WIFI_OCCUPIED,
+        OUTDOOR_ARMED,
+        DASH_SESSION,
+    }
+
     // Cooldown after user explicitly taps Disconnect so the app doesn't immediately re-link
     internal const val MANUAL_DISCONNECT_COOLDOWN_MS = 120_000L
     // Cooldown after a real streaming ride ends so residual cached scans don't re-wake after key-off
     internal const val SESSION_END_COOLDOWN_MS = 45_000L
+    // Per-departure failure budget: prevents failed-auth -> lease-release -> onLost -> reconnect loops
+    internal const val MAX_BG_FAILURES_PER_DEPARTURE = 2
+    internal const val BG_FAILURE_COOLDOWN_MS = 10 * 60_000L
+    // Suppress onLost re-arm briefly after our own lease release
+    private const val SELF_LEASE_RELEASE_SUPPRESS_MS = 8_000L
     // Maximum age of a Wi-Fi ScanResult to be considered "live" (20 seconds in microseconds)
     private const val MAX_SCAN_RESULT_AGE_US = 20_000_000L
     // Minimum RSSI (dBm) to trigger auto-connect so weak ghost beacons don't wake the app
     private const val MIN_SCAN_RSSI_DBM = -82
-    // Pocket WakeLock & Wi-Fi demand lease covering helmet-first + Tripper 20–50s cold boot
+    // Seat-level BLE RSSI threshold for experimental JioTag 2 / Find Hub proximity hint
+    internal const val BLE_PROXIMITY_RSSI_DBM = -75
+    // Pocket WakeLock & Wi-Fi demand lease covering Tripper cold boot
     private const val POCKET_WAKELOCK_MS = 62_000L
     private const val POCKET_WIFI_DEMAND_MS = 65_000L
-    // Android allows 4 background startScan() calls per 2-minute window
+    // Android allows 4 foreground startScan() calls per 2-minute window; background is 1 per 30 min
     private const val BG_SCAN_WINDOW_MS = 125_000L
     private const val BG_SCAN_MAX_PER_WINDOW = 4
     private const val BG_SCAN_MIN_INTERVAL_MS = 5_500L
-    // BLE FIRST_MATCH fires once on entering range; 10-min cooldown backstops chipsets that
-    // re-deliver matches, preventing an idle battery loop when a JioTag/helmet sits at home.
-    private const val BLE_WAKE_COOLDOWN_MS = 10 * 60_000L
-    // Battery: significant-motion fires on every walk; kept as constant for legacy helpers.
-    private const val MOTION_WAKE_COOLDOWN_MS = 15 * 60_000L
-    // Full post-Bluetooth schedule (62s wake lock + 4 scans) at most once per 2 minutes, so
-    // earbuds/watches flapping their connection can't keep the phone awake.
+    private const val BLE_WAKE_COOLDOWN_MS = 5 * 60_000L
+    // Outdoor-only motion wake cooldown
+    private const val MOTION_WAKE_COOLDOWN_MS = 75_000L
+    // Opportunistic USER_PRESENT background scan nudge respects Android's 1-per-30-min bg limit
+    private const val SCREEN_ON_SCAN_COOLDOWN_MS = 30 * 60_000L
     private const val POST_BT_FULL_SCHEDULE_COOLDOWN_MS = 120_000L
-    // Collapse bursts of passive network callbacks on a non-internet Wi-Fi into one check per
-    // network per window (validated internet Wi-Fi is skipped entirely — it can't be the Dash).
     private const val NETWORK_CHECK_DEBOUNCE_MS_UNVALIDATED = 3_000L
-    // Passive OS scan results are read (a location access) ONLY during an active wake window or
-    // in-flight Dash connect, and at most this often.
-    private const val PASSIVE_SCAN_READ_MIN_GAP_MS = 10_000L
+    private const val PASSIVE_SCAN_READ_MIN_GAP_MS = 5_000L
+    private const val PASSIVE_SCAN_IDLE_GAP_MS = 20_000L
     private const val ACTIVE_WAKE_WINDOW_MS = 75_000L
     private const val MAX_BLE_FILTERS = 8
     private const val BLE_PENDING_INTENT_REQ_CODE = 4709
     private const val WIFI_PENDING_INTENT_REQ_CODE = 4710
 
+    // Google Find Hub / Eddystone service UUID (AD type 0x16 service data, frame 0x40 normal / 0x41 separated)
+    private val UUID_GOOGLE_FMDN: android.os.ParcelUuid by lazy {
+        android.os.ParcelUuid.fromString("0000feaa-0000-1000-8000-00805f9b34fb")
+    }
+
     private val BIKE_BT_NAME_TOKENS = listOf(
-        "re_", "royal", "enfield", "tripper", "guerrilla", "himalayan",
-        "bluarmor", "sena", "cardo", "parani", "fodsports", "ejeas", "intercom", "helmet",
+        "re_", "re-", "royal", "enfield", "tripper", "guerrilla", "himalayan",
+        "him450", "grr450", "k1g",
+        "bluarmor", "sena", "cardo", "packtalk", "parani", "fodsports", "ejeas",
+        "axor", "vimoto", "freedconn", "asmax", "lexin", "interphone", "midland",
+        "n-com", "schuberth", "intercom", "helmet",
     )
 
-    private val wifiPendingIntentSeq = AtomicInteger(1)
     @Volatile private var scanCallbackRegistered = false
     @Volatile private var networkCallbackRegistered = false
+    @Volatile private var defaultNetworkCallbackRegistered = false
     @Volatile private var wifiPendingIntentRegistered = false
     @Volatile private var activeWifiPendingIntent: PendingIntent? = null
     @Volatile private var wifiStateReceiverRegistered = false
@@ -115,9 +140,11 @@ object FastReconnectManager {
     @Volatile private var motionTriggerArmed = false
     @Volatile private var lastManualDisconnectMs = 0L
     @Volatile private var lastSessionEndMs = 0L
+    @Volatile private var selfReleasedLeaseUntilMs = 0L
     @Volatile private var lastAutoTriggerMs = 0L
     @Volatile private var lastBleWakeMs = 0L
     @Volatile private var lastMotionWakeMs = 0L
+    @Volatile private var lastScreenOnScanMs = 0L
     @Volatile private var lastPostBtScheduleMs = 0L
     @Volatile private var lastFullPostBtScheduleMs = 0L
     @Volatile private var lastPassiveScanReadMs = 0L
@@ -137,6 +164,9 @@ object FastReconnectManager {
     private var pocketWifiLock: WifiManager.WifiLock? = null
     private var pocketWifiDemandReleaseFuture: ScheduledFuture<*>? = null
 
+    private val outdoorDemandSync = Any()
+    private var standingOutdoorWifiDemandCb: ConnectivityManager.NetworkCallback? = null
+
     private val bgScanSync = Any()
     private val recentBgScanTimestampsMs = ArrayDeque<Long>()
 
@@ -147,23 +177,95 @@ object FastReconnectManager {
     }
 
     /**
-     * Staggered post-ignition check schedule covering helmet-first BT link + Tripper Dash's
-     * 18–50s Linux AP cold boot while the phone is locked in Deep Doze.
+     * Canonical untrusted-compatible outdoor Wi-Fi demand request (AOSP Android 17).
+     * Removes `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_TRUSTED` so `UntrustedWifiNetworkFactory`
+     * enables auto-join of our untrusted `RE_*` suggestion while keeping default `NOT_RESTRICTED`
+     * and `NOT_VPN` capabilities intact.
+     */
+    fun buildOutdoorWifiDemandRequest(): NetworkRequest =
+        NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
+            .build()
+
+    /**
+     * Pure 4-state connectivity classifier so untrusted `VALIDATED` networks never falsely enter
+     * [ConnectivityState.INDOOR_QUIET] and unresolved/non-validated Wi-Fi enters [ConnectivityState.WIFI_OCCUPIED]
+     * (never re-arming broad `requestNetwork(PI)` while any Wi-Fi is already associated!).
+     */
+    internal fun classifyConnectivityState(
+        inActiveDashSession: Boolean,
+        anyWifiConnected: Boolean,
+        hasTrustedValidatedInternetWifi: Boolean,
+        onBikeWifi: Boolean,
+    ): ConnectivityState = when {
+        inActiveDashSession || onBikeWifi -> ConnectivityState.DASH_SESSION
+        hasTrustedValidatedInternetWifi -> ConnectivityState.INDOOR_QUIET
+        anyWifiConnected -> ConnectivityState.WIFI_OCCUPIED
+        else -> ConnectivityState.OUTDOOR_ARMED
+    }
+
+    /**
+     * Pure check matching Google Find Hub `0xFEAA` service-data frames (`0x40` normal, `0x41` separated)
+     * using mask `0xFE` — rejecting Eddystone UID (`0x00`), URL (`0x10`), TLM (`0x20`), EID (`0x30`).
+     */
+    internal fun isFindHubServiceDataFrame(firstByte: Byte): Boolean =
+        (firstByte.toInt() and 0xFE) == 0x40
+
+    /**
+     * Staggered post-ignition check schedule covering Tripper Dash's 18–50s Linux AP cold boot.
      */
     internal fun buildPostIgnitionCheckDelaysSec(): LongArray =
         longArrayOf(0L, 4L, 9L, 16L, 23L, 31L, 40L, 50L, 60L)
 
     /**
-     * Strategic active Wi-Fi scan wakeups (<= 4 scans in 2 min) spaced across 4s..48s so we catch
-     * both warm boots (4s) and slow cold boots after putting on a helmet (16s, 30s, 48s) without
-     * burning Android's 4-scan/2-min quota in the first 15 seconds.
+     * Strategic active Wi-Fi scan wakeups (<= 4 scans in 2 min) for foreground / Ride recovery.
      */
     internal fun buildWifiScanTriggerDelaysSec(): LongArray =
         longArrayOf(4L, 16L, 30L, 48L)
 
-    /** Gentle 2-scan wakeup schedule when `TYPE_SIGNIFICANT_MOTION` wakes out of Deep Doze. */
+    /** 3-scan wakeup schedule when outdoor `TYPE_SIGNIFICANT_MOTION` wakes out of Deep Doze. */
     internal fun buildMotionScanTriggerDelaysSec(): LongArray =
-        longArrayOf(3L, 22L)
+        longArrayOf(4L, 20L, 40L)
+
+    internal fun isDashSubnetAddress(addr: String?): Boolean {
+        val a = addr ?: return false
+        return a.startsWith("192.168.1.") || a.startsWith("192.168.43.")
+    }
+
+    internal fun hasDashSubnetLinkProperties(lp: LinkProperties?): Boolean {
+        if (lp == null) return false
+        val addrs = lp.linkAddresses.mapNotNull { it.address?.hostAddress }
+        val routes = lp.routes.mapNotNull { it.gateway?.hostAddress }
+        return (addrs + routes).any { isDashSubnetAddress(it) }
+    }
+
+    /**
+     * Pure gate deciding whether `WifiManager.ScanResultsCallback.onScanResultsAvailable()` may
+     * read `scanResults` (which Android logs as a location op).
+     *  • At home/office (validated internet Wi-Fi): NEVER read unless already in `ConnStage.WIFI`.
+     *  • Off home Wi-Fi (outdoors / parking / 5G): allowed (throttled to 20s idle / 5s active wake)
+     *    when a paired Dash SSID is known, so Wi-Fi-only riders auto-connect with zero BT setup.
+     */
+    internal fun shouldReadPassiveScanResults(
+        wirelessAutoEnabled: Boolean,
+        stage: ConnStage?,
+        onValidatedInternetWifi: Boolean,
+        hasPairedSsid: Boolean,
+        nowMs: Long,
+        activeWakeWindowUntilMs: Long,
+        lastReadMs: Long,
+    ): Boolean {
+        if (!wirelessAutoEnabled) return false
+        if (stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return false
+        if (stage == ConnStage.WIFI) return true
+        if (onValidatedInternetWifi) return false
+        val inActiveWindow = nowMs <= activeWakeWindowUntilMs
+        if (!inActiveWindow && !hasPairedSsid) return false
+        val minGap = if (inActiveWindow) PASSIVE_SCAN_READ_MIN_GAP_MS else PASSIVE_SCAN_IDLE_GAP_MS
+        return lastReadMs == 0L || nowMs - lastReadMs >= minGap
+    }
 
     /**
      * Pure helper: should a Bluetooth link of this [android.bluetooth.BluetoothClass.Device.Major]
@@ -193,10 +295,11 @@ object FastReconnectManager {
     /** True when the Bluetooth device in a connection broadcast could plausibly be the bike/helmet. */
     @SuppressLint("MissingPermission")
     fun isWakeRelevantBtIntent(context: Context, intent: Intent): Boolean {
+        val appCtx = context.applicationContext
         val dev = androidx.core.content.IntentCompat.getParcelableExtra(
             intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java,
         ) ?: return true
-        val canReadName = DeviceReadiness.hasBluetoothConnectPermission(context.applicationContext)
+        val canReadName = DeviceReadiness.hasBluetoothConnectPermission(appCtx)
         val name = if (canReadName) runCatching { dev.name }.getOrNull() else null
         val major = if (canReadName) runCatching { dev.bluetoothClass?.majorDeviceClass }.getOrNull() else null
         return isWakeRelevantBtMajorClass(major, nameLooksBikeRelated(name))
@@ -274,45 +377,32 @@ object FastReconnectManager {
     @SuppressLint("MissingPermission")
     fun acquirePocketWifiDemand(context: Context, durationMs: Long = POCKET_WIFI_DEMAND_MS) {
         val appCtx = context.applicationContext
+        if (isAnyWifiConnected(appCtx)) return
         synchronized(wifiDemandSync) {
             demandAppCtx = appCtx
             if (pocketWifiDemandCb == null) {
-                val req = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
+                val req = buildOutdoorWifiDemandRequest()
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(net: Network) {
                         scheduleNetworkCheck(appCtx, net)
                     }
                     override fun onCapabilitiesChanged(net: Network, caps: NetworkCapabilities) {
-                        scheduleNetworkCheck(appCtx, net)
+                        if (isTrustedValidatedInternetCapabilities(caps)) {
+                            releasePocketWifiDemand()
+                        } else {
+                            scheduleNetworkCheck(appCtx, net)
+                        }
                     }
                     override fun onLinkPropertiesChanged(net: Network, lp: LinkProperties) {
-                        scheduleNetworkCheck(appCtx, net)
+                        scheduleNetworkCheck(appCtx, net, bypassDebounce = hasDashSubnetLinkProperties(lp))
                     }
                 }
                 runCatching {
                     cm(appCtx).requestNetwork(req, cb)
                     pocketWifiDemandCb = cb
-                    Log.i(TAG, "Pre-registered non-internet Wi-Fi demand for ${durationMs / 1000}s pocket wake window")
+                    Log.i(TAG, "Pre-registered untrusted Wi-Fi demand for ${durationMs / 1000}s pocket wake window")
                 }.onFailure { e ->
                     Log.w(TAG, "acquirePocketWifiDemand failed: ${e.message}")
-                }
-            }
-            runCatching {
-                val wm = wifi(appCtx)
-                if (pocketWifiLock?.isHeld != true) {
-                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        @Suppress("DEPRECATION")
-                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                    }
-                    pocketWifiLock = wm.createWifiLock(lockMode, "northstar:pocket-wifi-demand").apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
                 }
             }
             pocketWifiDemandReleaseFuture?.cancel(false)
@@ -339,15 +429,183 @@ object FastReconnectManager {
         }
     }
 
-    fun notifyManualDisconnect() {
-        lastManualDisconnectMs = System.currentTimeMillis()
+    /**
+     * Evaluates the current 4-state connectivity model (`INDOOR_QUIET`, `WIFI_OCCUPIED`,
+     * `OUTDOOR_ARMED`, `DASH_SESSION`) so broad outdoor demand is ONLY armed when Wi-Fi is
+     * confirmed disconnected (never on Home Wi-Fi or unresolved Wi-Fi).
+     */
+    fun currentConnectivityState(context: Context): ConnectivityState {
+        val appCtx = context.applicationContext
+        val stage = DashViewModel.getInstance(appCtx).ui.value.stage
+        val inDash = stage == ConnStage.STREAMING || stage == ConnStage.AUTH || stage == ConnStage.WIFI
+        return classifyConnectivityState(
+            inActiveDashSession = inDash,
+            anyWifiConnected = isAnyWifiConnected(appCtx),
+            hasTrustedValidatedInternetWifi = isConnectedToValidatedInternetWifi(appCtx),
+            onBikeWifi = isCurrentlyOnBikeWifi(appCtx),
+        )
+    }
+
+    /**
+     * Standing zero-WakeLock outdoor untrusted Wi-Fi demand.
+     * Held ONLY in [ConnectivityState.OUTDOOR_ARMED] when wireless auto-connect is enabled,
+     * a paired Dash SSID exists, and neither cooldown nor failure budget is active.
+     */
+    @SuppressLint("MissingPermission")
+    fun syncOutdoorWifiDemand(context: Context) {
+        val appCtx = context.applicationContext
+        synchronized(wifiDemandSync) { if (demandAppCtx == null) demandAppCtx = appCtx }
+        val enabled = DashPrefs.wirelessAutoConnect(appCtx)
+        val hasSsid = DashConfig.get(appCtx).ssid.isNotBlank()
+        val state = currentConnectivityState(appCtx)
+        val now = System.currentTimeMillis()
+        if (!enabled || !hasSsid || state != ConnectivityState.OUTDOOR_ARMED ||
+            isBgFailureBudgetExhausted(appCtx, now) ||
+            now < selfReleasedLeaseUntilMs
+        ) {
+            releaseOutdoorWifiDemand()
+            if (state == ConnectivityState.INDOOR_QUIET) {
+                DashPrefs.clearBgFailures(appCtx)
+                disarmBleIgnitionWake(appCtx)
+                disarmMotionPocketWake(appCtx)
+                if (enabled) WifiArmJobService.scheduleWhenOnWifi(appCtx)
+            }
+            return
+        }
+        synchronized(outdoorDemandSync) {
+            if (standingOutdoorWifiDemandCb != null) return
+            val req = buildOutdoorWifiDemandRequest()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(net: Network) {
+                    scheduleNetworkCheck(appCtx, net)
+                }
+                override fun onCapabilitiesChanged(net: Network, caps: NetworkCapabilities) {
+                    if (isTrustedValidatedInternetCapabilities(caps)) {
+                        scanExecutor.execute {
+                            DashPrefs.clearBgFailures(appCtx)
+                            releaseOutdoorWifiDemand()
+                            disarmWifiPendingIntentWake(appCtx)
+                            disarmBleIgnitionWake(appCtx)
+                            disarmMotionPocketWake(appCtx)
+                            WifiArmJobService.scheduleWhenOnWifi(appCtx)
+                        }
+                    } else {
+                        scheduleNetworkCheck(appCtx, net)
+                    }
+                }
+                override fun onLinkPropertiesChanged(net: Network, lp: LinkProperties) {
+                    scheduleNetworkCheck(appCtx, net, bypassDebounce = hasDashSubnetLinkProperties(lp))
+                }
+                override fun onLost(net: Network) {
+                    scanExecutor.schedule({
+                        reconcileAfterWifiLoss(appCtx)
+                    }, 1500L, TimeUnit.MILLISECONDS)
+                }
+            }
+            runCatching {
+                cm(appCtx).requestNetwork(req, cb)
+                standingOutdoorWifiDemandCb = cb
+                Log.i(TAG, "Armed zero-WakeLock outdoor untrusted Wi-Fi demand")
+            }.onFailure { e ->
+                Log.w(TAG, "syncOutdoorWifiDemand failed: ${e.message}")
+            }
+        }
+    }
+
+    fun releaseOutdoorWifiDemand() {
+        val ctx = synchronized(wifiDemandSync) { demandAppCtx }
+        synchronized(outdoorDemandSync) {
+            val cb = standingOutdoorWifiDemandCb ?: return
+            standingOutdoorWifiDemandCb = null
+            if (ctx != null) {
+                runCatching { cm(ctx).unregisterNetworkCallback(cb) }
+            }
+        }
+    }
+
+    private fun reconcileAfterWifiLoss(appCtx: Context) {
+        val now = System.currentTimeMillis()
+        if (now < selfReleasedLeaseUntilMs) {
+            Log.d(TAG, "Skipping immediate re-arm after self-released lease")
+            return
+        }
+        if (isBgFailureBudgetExhausted(appCtx, now)) {
+            Log.i(TAG, "Background failure budget active — skipping auto re-arm until explicit Ride or home Wi-Fi")
+            return
+        }
+        syncWifiPendingIntentWake(appCtx)
+        syncOutdoorWifiDemand(appCtx)
+        syncMotionPocketWake(appCtx)
+        syncBleIgnitionWake(appCtx)
+    }
+
+    /** Called by [WifiArmJobService] when the phone steps off home/office Wi-Fi onto cellular. */
+    fun onLeftWifiToCellular(context: Context) {
+        val appCtx = context.applicationContext
+        ensureWatchersRegistered(appCtx)
+        reconcileAfterWifiLoss(appCtx)
+    }
+
+    fun notifySelfLeaseReleased() {
+        selfReleasedLeaseUntilMs = System.currentTimeMillis() + SELF_LEASE_RELEASE_SUPPRESS_MS
+    }
+
+    fun isBgFailureBudgetExhausted(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val cooldownUntil = DashPrefs.bgCooldownUntilMs(context)
+        if (cooldownUntil > 0L && nowMs < cooldownUntil) return true
+        val manualMs = maxOf(lastManualDisconnectMs, DashPrefs.manualDisconnectMs(context))
+        if (manualMs > 0L && nowMs - manualMs < MANUAL_DISCONNECT_COOLDOWN_MS) return true
+        return false
+    }
+
+    /**
+     * Records a background auth/connect failure so failed auth -> lease release -> onLost cannot
+     * spin in an infinite untrusted-AP reconnect loop (persisted across process death).
+     */
+    fun recordBgConnectionFailure(context: Context) {
+        val appCtx = context.applicationContext
+        val now = System.currentTimeMillis()
+        notifySelfLeaseReleased()
+        val nextCount = DashPrefs.bgFailureCount(appCtx) + 1
+        val cooldownUntil = if (nextCount >= MAX_BG_FAILURES_PER_DEPARTURE) {
+            now + BG_FAILURE_COOLDOWN_MS
+        } else {
+            now + 90_000L
+        }
+        DashPrefs.recordBgFailure(appCtx, nextCount, cooldownUntil)
+        disarmWifiPendingIntentWake(appCtx)
+        releaseOutdoorWifiDemand()
+        Log.i(TAG, "Recorded bg connect failure #$nextCount → auto-arm suppressed for ${(cooldownUntil - now) / 1000}s")
+    }
+
+    /** Explicit user Ride action (Ride Tile / Connect button) clears all failure budgets & latches. */
+    fun clearFailureBudgetForExplicitRide(context: Context) {
+        val appCtx = context.applicationContext
+        lastManualDisconnectMs = 0L
+        lastSessionEndMs = 0L
+        selfReleasedLeaseUntilMs = 0L
+        DashPrefs.clearBgFailures(appCtx)
+        DashPrefs.setManualDisconnectMs(appCtx, 0L)
+    }
+
+    fun notifyManualDisconnect(context: Context? = null) {
+        val now = System.currentTimeMillis()
+        lastManualDisconnectMs = now
+        notifySelfLeaseReleased()
+        (context ?: synchronized(wifiDemandSync) { demandAppCtx })?.let { ctx ->
+            DashPrefs.setManualDisconnectMs(ctx, now)
+            disarmWifiPendingIntentWake(ctx)
+        }
+        releaseOutdoorWifiDemand()
         releasePocketWifiDemand()
         releasePocketWakeLock()
     }
 
-    fun notifySessionStarted() {
-        // DashWifiManager now owns its session holdNetworkCallback & DashKeepAliveService locks.
+    fun notifySessionStarted(context: Context? = null) {
         lastBleWakeMs = 0L
+        (context ?: synchronized(wifiDemandSync) { demandAppCtx })?.let { ctx ->
+            DashPrefs.clearBgFailures(ctx)
+        }
         releasePocketWifiDemand()
         releasePocketWakeLock()
     }
@@ -356,20 +614,27 @@ object FastReconnectManager {
         lastSessionEndMs = System.currentTimeMillis()
         lastBleWakeMs = 0L
         activeWakeWindowUntilMs = 0L
+        notifySelfLeaseReleased()
         releasePocketWifiDemand()
         releasePocketWakeLock()
         val ctx = synchronized(wifiDemandSync) { demandAppCtx }
         if (ctx != null) {
             scanExecutor.schedule({
                 syncWifiPendingIntentWake(ctx, forceRearm = true)
+                syncOutdoorWifiDemand(ctx)
+                syncMotionPocketWake(ctx)
                 syncBleIgnitionWake(ctx, forceRearm = false)
-            }, 3L, TimeUnit.SECONDS)
+            }, 9L, TimeUnit.SECONDS)
         }
     }
 
     fun clearManualDisconnectCooldown() {
         lastManualDisconnectMs = 0L
         lastSessionEndMs = 0L
+        synchronized(wifiDemandSync) { demandAppCtx }?.let { ctx ->
+            DashPrefs.setManualDisconnectMs(ctx, 0L)
+            DashPrefs.clearBgFailures(ctx)
+        }
     }
 
     fun hasBackgroundLocationPermission(context: Context): Boolean =
@@ -389,22 +654,39 @@ object FastReconnectManager {
         }
     }.getOrDefault(false)
 
-    /** True when the phone is on a normal internet-validated Wi-Fi (home/office — never the Dash). */
+    /**
+     * Pure capability test for trusted validated internet Wi-Fi (Home / Office).
+     * Requires BOTH `NET_CAPABILITY_TRUSTED` and `NET_CAPABILITY_INTERNET` in addition to
+     * `NET_CAPABILITY_VALIDATED`, because Android 17 `NetworkMonitor` marks untrusted offline
+     * networks as `VALIDATED` when internet validation is skipped!
+     */
+    internal fun isTrustedValidatedInternetCapabilities(caps: NetworkCapabilities?): Boolean {
+        if (caps == null) return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    /** True when the phone is on a normal trusted internet-validated Wi-Fi (home/office — never the Dash). */
     @SuppressLint("MissingPermission")
     internal fun isConnectedToValidatedInternetWifi(context: Context): Boolean = runCatching {
         val connMgr = cm(context)
+        val cfg = DashConfig.get(context.applicationContext)
         connMgr.allNetworks.any { net ->
             val caps = connMgr.getNetworkCapabilities(net) ?: return@any false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (!isTrustedValidatedInternetCapabilities(caps)) return@any false
+            val info = caps.transportInfo as? WifiInfo
+            val ssid = info?.ssid.orEmpty().trim('"')
+            val isDashSsid = ssid.isNotBlank() && ssid != UNKNOWN_SSID &&
+                ((cfg.ssid.isNotBlank() && ssid == cfg.ssid) || ssid.startsWith(cfg.ssidPrefix))
+            !isDashSsid
         }
     }.getOrDefault(false)
 
     /**
-     * Build a 1-tap system intent ([Settings.ACTION_WIFI_ADD_NETWORKS], API 30+) so the rider can
-     * save their paired `RE_*` hotspot into Android's OS-managed Saved Wi-Fi list for hardware PNO
-     * screen-off auto-join. Must NOT set `FLAG_ACTIVITY_NEW_TASK` when launched via
-     * `ActivityResultLauncher`, otherwise Android immediately returns `RESULT_CANCELED`.
+     * Build a 1-tap system intent ([Settings.ACTION_WIFI_ADD_NETWORKS], API 30+) — kept for legacy
+     * callers only; WayDash v2.0.9 uses untrusted `WifiNetworkSuggestion` instead of Saved Wi-Fi.
      */
     fun createSystemSaveWifiIntent(context: Context): Intent? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
@@ -454,7 +736,7 @@ object FastReconnectManager {
                 val ssid = info?.ssid.orEmpty().trim('"')
                 if (ssid.isNotBlank() && ssid != UNKNOWN_SSID) {
                     (cfg.ssid.isNotBlank() && ssid == cfg.ssid) || ssid.startsWith(cfg.ssidPrefix)
-                } else if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                } else if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)) {
                     val lp = connMgr.getLinkProperties(net)
                     val addrs = lp?.linkAddresses?.mapNotNull { it.address?.hostAddress }.orEmpty()
                     val routes = lp?.routes?.mapNotNull { it.gateway?.hostAddress }.orEmpty()
@@ -464,45 +746,72 @@ object FastReconnectManager {
         }.getOrDefault(false)
     }
 
-    /** Ensure passive OS listeners, PendingIntent Wi-Fi wake, and bike-specific BLE wake filters are registered. */
+    /** Ensure passive OS listeners, PendingIntent Wi-Fi demand, outdoor demand, and optional triggers are registered. */
     fun ensureWatchersRegistered(context: Context) {
         val appCtx = context.applicationContext
         synchronized(wifiDemandSync) { if (demandAppCtx == null) demandAppCtx = appCtx }
         registerPassiveNetworkWatcher(appCtx)
+        registerDefaultNetworkWatcher(appCtx)
         syncWifiPendingIntentWake(appCtx)
+        syncOutdoorWifiDemand(appCtx)
         registerPassiveScanWatcher(appCtx)
         registerRuntimePocketTriggers(appCtx)
         syncBleIgnitionWake(appCtx)
-        // Battery/location: walking around at home/office used to trigger TYPE_SIGNIFICANT_MOTION
-        // → 40s WakeLock + Wi-Fi demand + Wi-Fi scans. Ensure any previously armed trigger is off.
-        disarmMotionPocketWake(appCtx)
+        syncMotionPocketWake(appCtx)
     }
 
     /**
-     * Entry point for the OS-managed `ConnectivityManager.registerNetworkCallback(..., PendingIntent)`
-     * broadcast. Note: Android's `ConnectivityService` releases a `PendingIntent` callback after
-     * delivering once (`releasePendingNetworkRequest`), so we mark it disarmed here and re-arm
-     * with a fresh URI sequence once Wi-Fi disconnects.
+     * Entry point for the OS-managed `ConnectivityManager.requestNetwork(outdoorReq, PendingIntent)`
+     * broadcast delivered to the non-exported [DashInternalWakeReceiver].
+     *
+     * Android's `ConnectivityService` schedules release of the PendingIntent request as soon as
+     * this broadcast completes (`releasePendingNetworkRequest`). Therefore:
+     *  • Reject stale generations (`seq != persistedActiveSeq`).
+     *  • If the delivered network is trusted internet Wi-Fi (Home/Office) or unresolved occupied
+     *    Wi-Fi, consume quietly WITHOUT re-registering broad demand (prevents infinite wake loop!).
+     *  • If it is an untrusted/Dash candidate, hand off immediately to [DashViewModel] (which
+     *    acquires the in-process hold lease and verifies `heldNetwork == deliveredNetwork`).
      */
-    fun onWifiNetworkPendingIntent(context: Context, network: Network?) {
+    @SuppressLint("MissingPermission")
+    fun onWifiNetworkPendingIntent(context: Context, network: Network?, seq: Int = 0) {
         val appCtx = context.applicationContext
+        val expectedSeq = DashPrefs.activeWifiPendingIntentSeq(appCtx)
+        if (seq > 0 && expectedSeq > 0 && seq != expectedSeq) {
+            Log.d(TAG, "Ignoring stale Wi-Fi PendingIntent delivery (seq=$seq != active=$expectedSeq)")
+            return
+        }
         wifiPendingIntentRegistered = false
         activeWifiPendingIntent = null
+        DashPrefs.setActiveWifiPendingIntentSeq(appCtx, 0)
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
-        ensureWatchersRegistered(appCtx)
-        // Joining a normal internet Wi-Fi (home/office) is never the Dash AP — don't grab a
-        // WakeLock or read SSID/location info for it.
-        val isValidatedInternet = network != null && runCatching {
-            cm(appCtx).getNetworkCapabilities(network)
-                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        }.getOrDefault(false)
-        if (!isValidatedInternet) {
-            acquirePocketWakeLock(appCtx, 10_000L)
-            scheduleNetworkCheck(appCtx, network)
+        if (isBgFailureBudgetExhausted(appCtx)) {
+            Log.i(TAG, "Wi-Fi PendingIntent delivered during failure cooldown — ignoring")
+            return
         }
-        scanExecutor.schedule({
-            syncWifiPendingIntentWake(appCtx)
-        }, 5L, TimeUnit.SECONDS)
+
+        val caps = network?.let { runCatching { cm(appCtx).getNetworkCapabilities(it) }.getOrNull() }
+        val isTrustedWifi = caps != null &&
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            !isCurrentlyOnBikeWifi(appCtx)
+        if (isTrustedWifi) {
+            Log.d(TAG, "Wi-Fi PendingIntent matched trusted Wi-Fi — entering INDOOR/OCCUPIED quietly")
+            releaseOutdoorWifiDemand()
+            disarmBleIgnitionWake(appCtx)
+            disarmMotionPocketWake(appCtx)
+            if (isTrustedValidatedInternetCapabilities(caps)) {
+                DashPrefs.clearBgFailures(appCtx)
+            }
+            WifiArmJobService.scheduleWhenOnWifi(appCtx)
+            registerPassiveNetworkWatcher(appCtx)
+            registerDefaultNetworkWatcher(appCtx)
+            return
+        }
+
+        ensureWatchersRegistered(appCtx)
+        acquirePocketWakeLock(appCtx, 15_000L)
+        scheduleNetworkCheck(appCtx, network, bypassDebounce = true)
     }
 
     /**
@@ -535,62 +844,58 @@ object FastReconnectManager {
         }
     }
 
-    /** Debounced entry point when hardware BLE `PendingIntent` detects the bike or paired JioTag. */
-    fun onBleIgnitionSighting(context: Context) {
+    /**
+     * Experimental JioTag 2 / Find Hub (`0xFEAA`) BLE proximity hint (opt-in only).
+     * Never authorizes projection or launches GPS on its own — only verifies outdoor Wi-Fi demand
+     * is freshly armed when a close (`>= -75 dBm`) beacon is seen while outdoors.
+     */
+    fun onBleProximityHint(context: Context, maxRssi: Int, resultCount: Int) {
         val appCtx = context.applicationContext
-        if (!DashPrefs.wirelessAutoConnect(appCtx)) return
+        if (DashPrefs.autoConnectMode(appCtx) != DashPrefs.AutoConnectMode.EXPERIMENTAL_BLE) return
+        if (maxRssi < BLE_PROXIMITY_RSSI_DBM) {
+            Log.d(TAG, "Ignoring distant Find Hub BLE hit (rssi=$maxRssi < $BLE_PROXIMITY_RSSI_DBM, count=$resultCount)")
+            return
+        }
+        val state = currentConnectivityState(appCtx)
+        if (state != ConnectivityState.OUTDOOR_ARMED) return
         val now = System.currentTimeMillis()
         if (now - lastBleWakeMs < BLE_WAKE_COOLDOWN_MS) return
-        val vm = DashViewModel.getInstance(appCtx)
-        if (vm.ui.value.stage == ConnStage.STREAMING || vm.ui.value.stage == ConnStage.AUTH) return
+        if (isBgFailureBudgetExhausted(appCtx, now)) return
         lastBleWakeMs = now
-        // Do NOT force-rearm BLE scanning here: CALLBACK_TYPE_FIRST_MATCH stays armed in the BT
-        // controller and fires again automatically only after the device leaves range and returns.
-        // Force-rearming every 50s caused an infinite wake/scan loop when a JioTag/helmet was at home!
-        schedulePostBluetoothChecks(appCtx, triggerActiveScans = true)
+        Log.i(TAG, "Close Find Hub / JioTag 2 BLE hint (rssi=$maxRssi dBm) → ensuring outdoor Wi-Fi demand is armed")
+        syncWifiPendingIntentWake(appCtx)
+        syncOutdoorWifiDemand(appCtx)
+    }
+
+    /** Legacy entry point kept for compatibility with [DashAutoConnectReceiver]. */
+    fun onBleIgnitionSighting(context: Context) {
+        onBleProximityHint(context, BLE_PROXIMITY_RSSI_DBM, 1)
     }
 
     /**
-     * Legacy significant-motion hook (no longer armed in [ensureWatchersRegistered] to protect
-     * idle battery & prevent background location accesses while walking with the app unused).
+     * Outdoor-only `TYPE_SIGNIFICANT_MOTION` DSP wake.
+     * Returns immediately unless in [ConnectivityState.OUTDOOR_ARMED].
      */
-    @Suppress("unused")
     private fun onSignificantMotionWake(appCtx: Context) {
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
-        val vm = DashViewModel.getInstance(appCtx)
-        val stage = vm.ui.value.stage
-        if (stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return
+        if (currentConnectivityState(appCtx) != ConnectivityState.OUTDOOR_ARMED) {
+            releaseOutdoorWifiDemand()
+            return
+        }
         val now = System.currentTimeMillis()
-        if (now - lastManualDisconnectMs < MANUAL_DISCONNECT_COOLDOWN_MS) return
-        if (now - lastMotionWakeMs < MOTION_WAKE_COOLDOWN_MS) return
+        if (isBgFailureBudgetExhausted(appCtx, now)) return
+        if (lastSessionEndMs > 0L && now - lastSessionEndMs < SESSION_END_COOLDOWN_MS) return
+        if (lastMotionWakeMs > 0L && now - lastMotionWakeMs < MOTION_WAKE_COOLDOWN_MS) return
         lastMotionWakeMs = now
+        activeWakeWindowUntilMs = maxOf(activeWakeWindowUntilMs, now + ACTIVE_WAKE_WINDOW_MS)
 
-        Log.i(TAG, "Significant motion after idle → waking Wi-Fi demand & gentle pocket scans")
-        acquirePocketWakeLock(appCtx, 38_000L)
-        acquirePocketWifiDemand(appCtx, 40_000L)
+        Log.i(TAG, "Outdoor significant motion → ensuring untrusted Wi-Fi demand is armed")
+        syncOutdoorWifiDemand(appCtx)
         syncWifiPendingIntentWake(appCtx)
         if (!isCurrentlyOnBikeWifi(appCtx)) {
             sync(appCtx, forceReset = false)
         }
-        for (delaySec in longArrayOf(0L, 3L, 10L, 22L, 34L)) {
-            scanExecutor.schedule({
-                val curStage = DashViewModel.getInstance(appCtx).ui.value.stage
-                if (curStage == ConnStage.STREAMING) return@schedule
-                checkActiveWifiAndAutoConnect(appCtx)
-                checkScanAndAutoConnect(appCtx)
-            }, delaySec, TimeUnit.SECONDS)
-        }
-        for (scanSec in buildMotionScanTriggerDelaysSec()) {
-            scanExecutor.schedule({
-                val curStage = DashViewModel.getInstance(appCtx).ui.value.stage
-                if (curStage == ConnStage.STREAMING || curStage == ConnStage.AUTH) return@schedule
-                if (isCurrentlyOnBikeWifi(appCtx)) {
-                    checkActiveWifiAndAutoConnect(appCtx)
-                    return@schedule
-                }
-                triggerThrottledBackgroundWifiScan(appCtx)
-            }, scanSec, TimeUnit.SECONDS)
-        }
+        checkActiveWifiAndAutoConnect(appCtx)
     }
 
     /**
@@ -655,6 +960,14 @@ object FastReconnectManager {
         }
     }
 
+    /** Trigger a quota-throttled Wi-Fi scan right after acquiring non-internet Wi-Fi demand. */
+    fun nudgeBackgroundWifiScan(context: Context) {
+        val appCtx = context.applicationContext
+        scanExecutor.execute {
+            triggerThrottledBackgroundWifiScan(appCtx)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun triggerThrottledBackgroundWifiScan(appCtx: Context) {
         if (!DashPrefs.wirelessAutoConnect(appCtx)) return
@@ -703,6 +1016,8 @@ object FastReconnectManager {
             disarmBleIgnitionWake(appCtx)
             disarmWifiPendingIntentWake(appCtx)
             disarmMotionPocketWake(appCtx)
+            WifiArmJobService.cancel(appCtx)
+            releaseOutdoorWifiDemand()
             releasePocketWifiDemand()
             return "Off · manual or in-app connect only"
         }
@@ -710,53 +1025,66 @@ object FastReconnectManager {
         val cfg = DashConfig.get(appCtx)
         val ssid = cfg.ssid
         if (ssid.isBlank()) {
+            releaseOutdoorWifiDemand()
             return "Active · passive watcher waiting for first ${cfg.ssidPrefix}* pairing"
         }
 
-        val requireInteraction = hasBackgroundLocationPermission(appCtx)
-        val signature = "$ssid|${cfg.password}|$requireInteraction|p100"
+        val rev = DashPrefs.suggestionRevision(appCtx)
+        val signature = "$ssid|rev$rev|untrusted_v2"
 
         // Fast idempotency check: if we already registered this exact suggestion, don't touch WifiManager!
         if (!forceReset && lastSyncedSignature == signature) {
-            return "Active · OS auto-joins $ssid even when app is closed (0% idle battery)"
+            syncOutdoorWifiDemand(appCtx)
+            syncWifiPendingIntentWake(appCtx)
+            return "Active · OS auto-joins $ssid (untrusted suggestion)"
         }
 
         return try {
             val w = wifi(appCtx)
-            // Safety guard: never remove suggestions while actively connected to the bike's Wi-Fi
+            // Safety guard: never modify suggestions while actively connected to the bike's Wi-Fi
             if (!forceReset && isCurrentlyOnBikeWifi(appCtx)) {
                 Log.d(TAG, "Currently connected to bike Wi-Fi '$ssid' — deferring suggestion update")
-                return "Active · OS auto-joins $ssid even when app is closed (0% idle battery)"
+                return "Active · OS auto-joins $ssid (untrusted suggestion)"
             }
 
             if (!forceReset && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val existing = runCatching { w.networkSuggestions }.getOrNull().orEmpty()
                 val exactMatch = existing.any {
-                    it.ssid == ssid && it.isAppInteractionRequired == requireInteraction && it.priority == 100
+                    it.ssid == ssid && it.isUntrusted && !it.isAppInteractionRequired
                 }
                 if (exactMatch) {
                     lastSyncedSignature = signature
-                    Log.d(TAG, "WifiNetworkSuggestion already active for '$ssid' — skipping re-register")
-                    return "Active · OS auto-joins $ssid even when app is closed (0% idle battery)"
-                }
-                // Remove stale variant (e.g. after user upgraded location permission) while NOT on bike Wi-Fi
-                val staleForSsid = existing.filter { it.ssid == ssid }
-                if (staleForSsid.isNotEmpty()) {
-                    runCatching { w.removeNetworkSuggestions(staleForSsid) }
+                    syncOutdoorWifiDemand(appCtx)
+                    syncWifiPendingIntentWake(appCtx)
+                    Log.d(TAG, "Untrusted WifiNetworkSuggestion already active for '$ssid' — skipping re-register")
+                    return "Active · OS auto-joins $ssid (untrusted suggestion)"
                 }
             }
 
-            val activeSuggestions = buildSuggestions(appCtx, ssid, cfg.password)
-            if (forceReset) {
-                runCatching { w.removeNetworkSuggestions(buildAllSuggestionVariants(ssid, cfg.password)) }
-            }
+            val activeSuggestions = buildSuggestions(ssid, cfg.password)
+            // In-place update on Android 11+ (WifiNetworkSuggestion.equals excludes trust/priority/passphrase
+            // and preserves user's auto-join preference). Only remove obsolete SSIDs if needed.
             val status = w.addNetworkSuggestions(activeSuggestions)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val post = runCatching { w.networkSuggestions }.getOrNull().orEmpty()
+                val obsolete = post.filter { it.ssid != ssid }
+                if (obsolete.isNotEmpty()) {
+                    runCatching { w.removeNetworkSuggestions(obsolete) }
+                }
+                val hasUntrusted = post.any { it.ssid == ssid && it.isUntrusted }
+                if (!hasUntrusted && forceReset) {
+                    runCatching { w.removeNetworkSuggestions(emptyList()) }
+                    w.addNetworkSuggestions(activeSuggestions)
+                }
+            }
             if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS ||
                 status == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE
             ) {
                 lastSyncedSignature = signature
-                Log.i(TAG, "WifiNetworkSuggestion active for '$ssid' (bgLoc=$requireInteraction, priority=100)")
-                "Active · OS auto-joins $ssid even when app is closed (0% idle battery)"
+                syncOutdoorWifiDemand(appCtx)
+                syncWifiPendingIntentWake(appCtx)
+                Log.i(TAG, "Untrusted WifiNetworkSuggestion active for '$ssid' (rev=$rev)")
+                "Active · OS auto-joins $ssid (untrusted suggestion)"
             } else {
                 Log.w(TAG, "addNetworkSuggestions status=$status")
                 "Active · passive Wi-Fi watcher enabled for $ssid"
@@ -767,75 +1095,115 @@ object FastReconnectManager {
         }
     }
 
+    /** Human-readable Android 12+ (API 31+) suggestion user approval status label. */
+    fun suggestionApprovalLabel(status: Int): String = when {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> "Registered (API < 31)"
+        status == WifiManager.STATUS_SUGGESTION_APPROVAL_APPROVED_BY_USER -> "Approved"
+        status == WifiManager.STATUS_SUGGESTION_APPROVAL_APPROVED_BY_CARRIER_PRIVILEGE -> "Carrier-approved"
+        status == WifiManager.STATUS_SUGGESTION_APPROVAL_PENDING -> "Waiting for Android approval"
+        status == WifiManager.STATUS_SUGGESTION_APPROVAL_REJECTED_BY_USER -> "Rejected in Android Settings"
+        else -> "Unknown"
+    }
+
     @SuppressLint("MissingPermission")
     fun clearSuggestions(context: Context) {
         val appCtx = context.applicationContext
         lastSyncedSignature = null
-        val cfg = DashConfig.get(appCtx)
         val w = wifi(appCtx)
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val existing = w.networkSuggestions
-                if (existing.isNotEmpty()) {
-                    w.removeNetworkSuggestions(existing)
-                    return
-                }
-            }
-            if (cfg.ssid.isNotBlank()) {
-                w.removeNetworkSuggestions(buildAllSuggestionVariants(cfg.ssid, cfg.password))
+            // Passing emptyList() tells Android WifiManager to remove ALL suggestions added by this app.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                w.removeNetworkSuggestions(emptyList(), WifiManager.ACTION_REMOVE_SUGGESTION_DISCONNECT)
+            } else {
+                w.removeNetworkSuggestions(emptyList())
             }
         }
-    }
-
-    private fun buildSuggestions(context: Context, ssid: String, password: String): List<WifiNetworkSuggestion> {
-        val requireInteraction = hasBackgroundLocationPermission(context)
-        val suggestion = WifiNetworkSuggestion.Builder()
-            .setSsid(ssid)
-            .setPriority(100)
-            .setIsAppInteractionRequired(requireInteraction)
-            .apply {
-                if (password.isNotBlank()) setWpa2Passphrase(password)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setIsInitialAutojoinEnabled(true)
-                }
-            }
-            .build()
-        return listOf(suggestion)
-    }
-
-    private fun buildAllSuggestionVariants(ssid: String, password: String): List<WifiNetworkSuggestion> {
-        val out = ArrayList<WifiNetworkSuggestion>(4)
-        for (interactive in listOf(true, false)) {
-            for (prio in listOf(0, 100)) {
-                out += WifiNetworkSuggestion.Builder()
-                    .setSsid(ssid)
-                    .setPriority(prio)
-                    .setIsAppInteractionRequired(interactive)
-                    .apply {
-                        if (password.isNotBlank()) setWpa2Passphrase(password)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            setIsInitialAutojoinEnabled(true)
-                        }
-                    }
-                    .build()
-            }
-        }
-        return out
     }
 
     /**
-     * Registers a hardware-offloaded zero-battery BLE `PendingIntent` scan (`SCAN_MODE_LOW_POWER`)
-     * with strict [ScanFilter]s matching the rider's paired JioTag 2, bonded bike/helmet/audio
-     * Bluetooth MACs, and paired `RE_*` Tripper unit name.
+     * Audited 11-step pairing reset ("Reset WayDash Pairing"):
+     *  1. Invalidate automatic connection generations & cancel departure job
+     *  2. Release current and persisted legacy PendingIntent Wi-Fi demand requests
+     *  3. Stop BLE scanning and motion triggers
+     *  4. Release outdoor & pocket Wi-Fi demand callbacks and wake locks
+     *  5. Remove all WayDash Wi-Fi suggestions (`emptyList()`)
+     *  6. Optionally disassociate Wi-Fi CompanionDeviceManager associations
+     *  7. Clear local pairing credentials, saved-SSID flag, failure budgets, and bump revision.
+     */
+    fun resetAllWifiState(context: Context, disassociateCompanion: Boolean = true) {
+        val appCtx = context.applicationContext
+        notifySelfLeaseReleased()
+        WifiArmJobService.cancel(appCtx)
+        disarmWifiPendingIntentWake(appCtx)
+        disarmBleIgnitionWake(appCtx)
+        disarmMotionPocketWake(appCtx)
+        releasePocketWifiDemand()
+        releaseOutdoorWifiDemand()
+        releasePocketWakeLock()
+        clearSuggestions(appCtx)
+        if (disassociateCompanion) {
+            DashWifiCompanionHelper.disassociateAll(appCtx)
+        }
+        val cfg = DashConfig.get(appCtx)
+        cfg.forgetDash()
+        cfg.password = DashConfig.DEFAULT_PASSWORD
+        cfg.ssidPrefix = DashConfig.DEFAULT_PREFIX
+        DashPrefs.setWifiSavedSsid(appCtx, "")
+        DashPrefs.bumpSuggestionRevision(appCtx)
+        lastSyncedSignature = null
+        lastBleFilterSignature = null
+        lastTriggeredScanTimestampUs = 0L
+        lastAutoTriggerMs = 0L
+        lastMotionWakeMs = 0L
+        lastScreenOnScanMs = 0L
+        lastPassiveScanReadMs = 0L
+        activeWakeWindowUntilMs = 0L
+        clearFailureBudgetForExplicitRide(appCtx)
+        synchronized(networkCheckSync) { lastNetworkCheckMs.clear() }
+        Log.i(TAG, "Reset all WayDash Wi-Fi pairing state, suggestions, requests, and companion associations")
+        sync(appCtx, forceReset = false)
+    }
+
+    /**
+     * Optimal Android 17 untrusted suggestion (API 30+):
+     * `setUntrusted(true)` + `setCredentialSharedWithUser(false)` avoids Android's normal
+     * internet-validation path (`NetworkMonitorUtils`) so the offline `RE_*` AP is never
+     * penalized/disabled as "No internet". On API 29, falls back to basic suggestion.
+     */
+    private fun buildSuggestions(ssid: String, password: String): List<WifiNetworkSuggestion> {
+        val builder = WifiNetworkSuggestion.Builder()
+            .setSsid(ssid)
+            .setIsAppInteractionRequired(false)
+            .setIsUserInteractionRequired(false)
+        if (password.isNotBlank()) builder.setWpa2Passphrase(password)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder
+                .setUntrusted(true)
+                .setCredentialSharedWithUser(false)
+                .setIsInitialAutojoinEnabled(true)
+        }
+        return listOf(builder.build())
+    }
+
+    /**
+     * Experimental outdoor-only hardware BLE `PendingIntent` proximity hint for JioTag 2 / Google
+     * Find Hub (`0xFEAA` service data frames `0x40`/`0x41`, immune to 1024s MAC rotation).
      *
-     * Uses `MATCH_MODE_AGGRESSIVE` + `MATCH_NUM_MAX_ADVERTISEMENT` (previously `MATCH_NUM_ONE_ADVERTISEMENT`
-     * went deaf after matching a single beacon earlier in the day, and `MATCH_MODE_STICKY` dropped
-     * pocket-attenuated advertisements!).
+     * Armed ONLY when:
+     *  • User explicitly enabled [DashPrefs.AutoConnectMode.EXPERIMENTAL_BLE]
+     *  • Device is in [ConnectivityState.OUTDOOR_ARMED] (0% drain indoors on Home Wi-Fi)
+     *
+     * Uses `ScanFilter.setServiceData(0xFEAA, 0x40, mask 0xFE)` (NOT `setServiceUuid`, which
+     * misses Find Hub AD type `0x16` packets!) and sets hardware controller `setRssiThreshold(-75)`
+     * on API 36.1+ so approaching from `-92 dBm` doesn't consume `FIRST_MATCH` prematurely.
      */
     @SuppressLint("MissingPermission")
     fun syncBleIgnitionWake(context: Context, forceRearm: Boolean = false) {
         val appCtx = context.applicationContext
-        if (!DashPrefs.wirelessAutoConnect(appCtx)) {
+        val mode = DashPrefs.autoConnectMode(appCtx)
+        if (mode != DashPrefs.AutoConnectMode.EXPERIMENTAL_BLE ||
+            currentConnectivityState(appCtx) != ConnectivityState.OUTDOOR_ARMED
+        ) {
             disarmBleIgnitionWake(appCtx)
             return
         }
@@ -847,48 +1215,22 @@ object FastReconnectManager {
 
         val filters = ArrayList<ScanFilter>()
         val sigParts = ArrayList<String>()
-        val seenMacs = HashSet<String>()
 
-        // 1. Paired JioTag 2 MAC (from BikeTrackerManager)
+        // 1. Google Find Hub / JioTag 2 Service Data (AD type 0x16, UUID 0xFEAA, frame 0x40/0x41)
+        filters += ScanFilter.Builder()
+            .setServiceData(UUID_GOOGLE_FMDN, byteArrayOf(0x40), byteArrayOf(0xFE.toByte()))
+            .build()
+        sigParts += "fmdn:0xFEAA:0x40/0xFE"
+
+        // 2. Optional static MAC if user paired a static-address tag in BikeTrackerManager
         val pairedTagMac = runCatching {
             BikeTrackerManager.get(appCtx).state.value.pairedTagMac.trim().uppercase()
         }.getOrDefault("")
-        if (BluetoothAdapter.checkBluetoothAddress(pairedTagMac) && seenMacs.add(pairedTagMac)) {
+        if (BluetoothAdapter.checkBluetoothAddress(pairedTagMac)) {
             filters += ScanFilter.Builder().setDeviceAddress(pairedTagMac).build()
             sigParts += "tag:$pairedTagMac"
         }
 
-        // 2. Learned Tripper Dash unit name (RE_*)
-        val learnedSsid = DashConfig.get(appCtx).ssid.trim()
-        if (learnedSsid.isNotBlank()) {
-            filters += ScanFilter.Builder().setDeviceName(learnedSsid).build()
-            sigParts += "name:$learnedSsid"
-        }
-
-        // 3. Bonded bike / Tripper / helmet intercom Bluetooth MACs — ONLY devices whose name looks
-        // bike/helmet-related. Adding every bonded device (watches, earbuds, car kits) made the
-        // hardware scanner wake WayDash on their constant advertisements → heavy background drain.
-        if (DeviceReadiness.hasBluetoothConnectPermission(appCtx)) {
-            val bonded = runCatching { adapter.bondedDevices }.getOrNull().orEmpty().toList()
-            for (dev in bonded) {
-                if (filters.size >= MAX_BLE_FILTERS) break
-                val name = runCatching { dev.name.orEmpty() }.getOrDefault("")
-                if (!nameLooksBikeRelated(name)) continue
-                val addr = dev.address?.uppercase().orEmpty()
-                if (BluetoothAdapter.checkBluetoothAddress(addr) && seenMacs.add(addr)) {
-                    filters += ScanFilter.Builder().setDeviceAddress(addr).build()
-                    sigParts += "bt:$addr"
-                }
-            }
-        }
-
-        if (filters.isEmpty()) {
-            // No bike-specific target → make sure no (possibly older, broader) hardware scan
-            // armed by a previous app version/process keeps waking us.
-            lastBleFilterSignature = null
-            runCatching { scanner.stopScan(buildBleWakePendingIntent(appCtx)) }
-            return
-        }
         val sig = sigParts.sorted().joinToString("|")
         if (!forceRearm && sig == lastBleFilterSignature) return
 
@@ -897,18 +1239,20 @@ object FastReconnectManager {
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
                 .setReportDelay(0L)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                // FIRST_MATCH: one wake when the bike/tag comes into range, not one per advert.
                 settingsBuilder
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_FIRST_MATCH)
-                    .setMatchMode(ScanSettings.MATCH_MODE_STICKY)
-                    .setNumOfMatches(ScanSettings.MATCH_NUM_ONE_ADVERTISEMENT)
+                    .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+                    .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
+            }
+            if (Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+                settingsBuilder.setRssiThreshold(BLE_PROXIMITY_RSSI_DBM)
             }
             val pi = buildBleWakePendingIntent(appCtx)
             runCatching { scanner.stopScan(pi) }
             val err = scanner.startScan(filters, settingsBuilder.build(), pi)
             if (err == 0) {
                 lastBleFilterSignature = sig
-                Log.i(TAG, "Armed hardware screen-off BLE ignition wake (${filters.size} filter(s): $sig)")
+                Log.i(TAG, "Armed outdoor Find Hub / JioTag 2 BLE hint (${filters.size} filter(s), rssi>=$BLE_PROXIMITY_RSSI_DBM)")
             } else {
                 Log.w(TAG, "Hardware BLE PendingIntent startScan returned code=$err")
             }
@@ -929,8 +1273,8 @@ object FastReconnectManager {
     }
 
     private fun buildBleWakePendingIntent(appCtx: Context): PendingIntent {
-        val intent = Intent(appCtx, DashAutoConnectReceiver::class.java).apply {
-            action = DashAutoConnectReceiver.ACTION_BLE_BIKE_WAKE
+        val intent = Intent(appCtx, DashInternalWakeReceiver::class.java).apply {
+            action = DashInternalWakeReceiver.ACTION_BLE_BIKE_WAKE
         }
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
@@ -1039,13 +1383,34 @@ object FastReconnectManager {
                         }
                         Intent.ACTION_USER_PRESENT,
                         Intent.ACTION_SCREEN_ON -> {
-                            // Battery/location: everyday phone unlocks shouldn't trigger Wi-Fi
-                            // scans or location-bearing SSID reads. Only nudge an in-flight
-                            // connection attempt that is already waiting for the bike AP.
+                            // Zero-cost at home/office (validated internet Wi-Fi releases outdoor demand
+                            // and returns immediately); outdoors (parking lot / 5G), pre-demands
+                            // non-internet Wi-Fi and triggers a throttled scan so RE_* joins on screen wake.
                             scanExecutor.execute {
+                                if (isConnectedToValidatedInternetWifi(appCtx)) {
+                                    releaseOutdoorWifiDemand()
+                                    return@execute
+                                }
+                                syncOutdoorWifiDemand(appCtx)
                                 val stage = DashViewModel.getInstance(appCtx).ui.value.stage
-                                if (stage == ConnStage.WIFI) {
-                                    checkActiveWifiAndAutoConnect(appCtx)
+                                if (stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return@execute
+                                val now = System.currentTimeMillis()
+                                val manualCool = lastManualDisconnectMs > 0L && now - lastManualDisconnectMs < MANUAL_DISCONNECT_COOLDOWN_MS
+                                val sessionCool = lastSessionEndMs > 0L && now - lastSessionEndMs < SESSION_END_COOLDOWN_MS
+                                if (stage != ConnStage.WIFI &&
+                                    !isCurrentlyOnBikeWifi(appCtx) &&
+                                    !manualCool &&
+                                    !sessionCool &&
+                                    now - lastScreenOnScanMs >= SCREEN_ON_SCAN_COOLDOWN_MS
+                                ) {
+                                    lastScreenOnScanMs = now
+                                    activeWakeWindowUntilMs = maxOf(activeWakeWindowUntilMs, now + 35_000L)
+                                    acquirePocketWifiDemand(appCtx, 32_000L)
+                                    triggerThrottledBackgroundWifiScan(appCtx)
+                                }
+                                checkActiveWifiAndAutoConnect(appCtx)
+                                if (DashConfig.get(appCtx).ssid.isNotBlank()) {
+                                    checkScanAndAutoConnect(appCtx)
                                 }
                             }
                         }
@@ -1066,10 +1431,11 @@ object FastReconnectManager {
     }
 
     private fun buildWifiWakePendingIntent(appCtx: Context, seq: Int): PendingIntent {
-        val intent = Intent(appCtx, DashAutoConnectReceiver::class.java).apply {
-            action = DashAutoConnectReceiver.ACTION_WIFI_NET_AVAILABLE
-            // Unique data URI per registration avoids AOSP Issue 546793419 where ConnectivityService's
-            // post-delivery releasePendingNetworkRequest cancels a re-registered filterEquals Intent!
+        val intent = Intent(appCtx, DashInternalWakeReceiver::class.java).apply {
+            action = DashInternalWakeReceiver.ACTION_WIFI_NET_AVAILABLE
+            // Unique data URI per genuine registration avoids AOSP Issue 546793419 where
+            // ConnectivityService's post-delivery releasePendingNetworkRequest cancels a
+            // re-registered filterEquals Intent.
             data = Uri.parse("waydash://wifi-wake/$seq")
         }
         // FLAG_MUTABLE is required on Android 12+ so ConnectivityService can attach EXTRA_NETWORK.
@@ -1082,57 +1448,116 @@ object FastReconnectManager {
     }
 
     /**
-     * Registers an OS-managed `ConnectivityManager.registerNetworkCallback(NetworkRequest, PendingIntent)`
-     * that lives inside `system_server` and survives app process death / swipe-away.
+     * Registers an OS-managed `ConnectivityManager.requestNetwork(outdoorRequest, PendingIntent)`
+     * that creates REAL untrusted Wi-Fi demand inside `system_server` and survives app process
+     * death / Deep Doze with 0% CPU wake lock.
      *
-     * IMPORTANT (AOSP `ConnectivityService` single-shot behavior):
-     * `registerNetworkCallback(NetworkRequest, PendingIntent)` fires at most ONCE and is then
-     * released by `ConnectivityService` — and if registered while ALREADY on home/office Wi-Fi, it
-     * fires immediately and consumes itself! Therefore we arm it whenever NO Wi-Fi is connected
-     * (and re-arm automatically in `onLost` the moment home/office Wi-Fi disconnects), using a
-     * fresh URI sequence each time so it sits armed in `system_server` ready for `RE_*`!
+     * Armed STRICTLY in [ConnectivityState.OUTDOOR_ARMED] (never while on Home Wi-Fi or
+     * [ConnectivityState.WIFI_OCCUPIED], which would trigger an immediate wakeup loop).
+     * Persists the active sequence in [DashPrefs] so orphan requests from a prior process can be
+     * cleanly released via `releaseNetworkRequest(pi)`.
      */
     @SuppressLint("MissingPermission")
     fun syncWifiPendingIntentWake(context: Context, forceRearm: Boolean = false) {
         val appCtx = context.applicationContext
-        if (!DashPrefs.wirelessAutoConnect(appCtx)) {
+        val enabled = DashPrefs.wirelessAutoConnect(appCtx)
+        val hasSsid = DashConfig.get(appCtx).ssid.isNotBlank()
+        val now = System.currentTimeMillis()
+        if (!enabled || !hasSsid || isBgFailureBudgetExhausted(appCtx, now) || now < selfReleasedLeaseUntilMs) {
             disarmWifiPendingIntentWake(appCtx)
             return
         }
-        if (wifiPendingIntentRegistered && !forceRearm) return
-        // Wait until disconnected from home/office Wi-Fi so the single-shot PendingIntent isn't
-        // immediately consumed by an already-connected router.
-        if (isAnyWifiConnected(appCtx)) return
-        try {
-            activeWifiPendingIntent?.let { oldPi ->
-                runCatching { cm(appCtx).unregisterNetworkCallback(oldPi) }
+        val state = currentConnectivityState(appCtx)
+        if (state != ConnectivityState.OUTDOOR_ARMED) {
+            // Never arm broad requestNetwork(PI) while ANY Wi-Fi is connected (INDOOR_QUIET,
+            // WIFI_OCCUPIED, or DASH_SESSION) — prevents immediate wakeup loop!
+            if (state == ConnectivityState.INDOOR_QUIET) {
+                WifiArmJobService.scheduleWhenOnWifi(appCtx)
             }
-            val req = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            val pi = buildWifiWakePendingIntent(appCtx, wifiPendingIntentSeq.getAndIncrement())
-            cm(appCtx).registerNetworkCallback(req, pi)
+            return
+        }
+        val persistedSeq = DashPrefs.activeWifiPendingIntentSeq(appCtx)
+        if ((wifiPendingIntentRegistered || persistedSeq > 0) && !forceRearm) {
+            wifiPendingIntentRegistered = true
+            return
+        }
+        try {
+            WifiArmJobService.cancel(appCtx)
+            releaseAnyPersistedWifiPendingIntent(appCtx)
+            val seq = DashPrefs.nextWifiPendingIntentSeq(appCtx)
+            val req = buildOutdoorWifiDemandRequest()
+            val pi = buildWifiWakePendingIntent(appCtx, seq)
+            cm(appCtx).requestNetwork(req, pi)
             activeWifiPendingIntent = pi
             wifiPendingIntentRegistered = true
-            Log.i(TAG, "Armed OS PendingIntent Wi-Fi wake callback in system_server (disconnected standby)")
+            DashPrefs.setActiveWifiPendingIntentSeq(appCtx, seq)
+            Log.i(TAG, "Armed OS requestNetwork(untrusted, PI) in system_server (seq=$seq, OUTDOOR_ARMED)")
         } catch (e: Exception) {
             Log.w(TAG, "syncWifiPendingIntentWake failed: ${e.message}")
         }
     }
 
-    private fun disarmWifiPendingIntentWake(appCtx: Context) {
-        wifiPendingIntentRegistered = false
-        val pi = activeWifiPendingIntent ?: return
+    private fun releaseAnyPersistedWifiPendingIntent(appCtx: Context) {
+        val connMgr = cm(appCtx)
+        activeWifiPendingIntent?.let { oldPi ->
+            runCatching { connMgr.releaseNetworkRequest(oldPi) }
+            runCatching { connMgr.unregisterNetworkCallback(oldPi) }
+        }
+        val persistedSeq = DashPrefs.activeWifiPendingIntentSeq(appCtx)
+        if (persistedSeq > 0) {
+            val legacyPi = buildWifiWakePendingIntent(appCtx, persistedSeq)
+            runCatching { connMgr.releaseNetworkRequest(legacyPi) }
+            runCatching { connMgr.unregisterNetworkCallback(legacyPi) }
+        }
         activeWifiPendingIntent = null
-        runCatching {
-            cm(appCtx).unregisterNetworkCallback(pi)
+        wifiPendingIntentRegistered = false
+        DashPrefs.setActiveWifiPendingIntentSeq(appCtx, 0)
+    }
+
+    private fun disarmWifiPendingIntentWake(appCtx: Context) {
+        WifiArmJobService.cancel(appCtx)
+        releaseAnyPersistedWifiPendingIntent(appCtx)
+    }
+
+    /**
+     * Monitors the system default network (5G/LTE vs Home Wi-Fi) independently of Wi-Fi callbacks
+     * so leaving Home Wi-Fi — even into an underground garage with no cellular — reconciles
+     * `OUTDOOR_ARMED` immediately while the process is alive.
+     */
+    @SuppressLint("MissingPermission")
+    private fun registerDefaultNetworkWatcher(appCtx: Context) {
+        if (defaultNetworkCallbackRegistered) return
+        try {
+            cm(appCtx).registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (isTrustedValidatedInternetCapabilities(caps)) {
+                        scanExecutor.execute {
+                            DashPrefs.clearBgFailures(appCtx)
+                            releaseOutdoorWifiDemand()
+                            disarmWifiPendingIntentWake(appCtx)
+                            disarmBleIgnitionWake(appCtx)
+                            disarmMotionPocketWake(appCtx)
+                            if (DashPrefs.wirelessAutoConnect(appCtx)) {
+                                WifiArmJobService.scheduleWhenOnWifi(appCtx)
+                            }
+                        }
+                    }
+                }
+                override fun onLost(network: Network) {
+                    scanExecutor.schedule({
+                        reconcileAfterWifiLoss(appCtx)
+                    }, 1500L, TimeUnit.MILLISECONDS)
+                }
+            })
+            defaultNetworkCallbackRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "registerDefaultNetworkWatcher failed: ${e.message}")
         }
     }
 
     /**
      * Registers a zero-battery passive [ConnectivityManager.NetworkCallback] for Wi-Fi networks
-     * (including non-internet hotspots like the Tripper Dash) plus a runtime
+     * (including untrusted/non-internet hotspots like the Tripper Dash) plus a runtime
      * [WifiManager.NETWORK_STATE_CHANGED_ACTION] receiver.
      */
     @SuppressLint("MissingPermission")
@@ -1140,43 +1565,35 @@ object FastReconnectManager {
         val appCtx = context.applicationContext
         if (!networkCallbackRegistered) {
             try {
-                val req = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-
-                val cb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    // No FLAG_INCLUDE_LOCATION_INFO: with it, every RSSI/capability change on any
-                    // Wi-Fi delivered location-bearing callbacks that Android counted as WayDash
-                    // location access (permanent location indicator + wakeups with app unused).
-                    object : ConnectivityManager.NetworkCallback() {
-                        override fun onAvailable(network: Network) {
+                val req = buildOutdoorWifiDemandRequest()
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    // No FLAG_INCLUDE_LOCATION_INFO: avoids location indicators/wakeups on home Wi-Fi.
+                    override fun onAvailable(network: Network) {
+                        scheduleNetworkCheck(appCtx, network)
+                    }
+                    override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                        if (isTrustedValidatedInternetCapabilities(caps)) {
+                            scanExecutor.execute {
+                                DashPrefs.clearBgFailures(appCtx)
+                                releaseOutdoorWifiDemand()
+                                disarmWifiPendingIntentWake(appCtx)
+                                disarmBleIgnitionWake(appCtx)
+                                disarmMotionPocketWake(appCtx)
+                                if (DashPrefs.wirelessAutoConnect(appCtx)) {
+                                    WifiArmJobService.scheduleWhenOnWifi(appCtx)
+                                }
+                            }
+                        } else {
                             scheduleNetworkCheck(appCtx, network)
-                        }
-                        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                            scheduleNetworkCheck(appCtx, network)
-                        }
-                        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
-                            scheduleNetworkCheck(appCtx, network)
-                        }
-                        override fun onLost(network: Network) {
-                            scanExecutor.schedule({ syncWifiPendingIntentWake(appCtx) }, 1L, TimeUnit.SECONDS)
                         }
                     }
-                } else {
-                    object : ConnectivityManager.NetworkCallback() {
-                        override fun onAvailable(network: Network) {
-                            scheduleNetworkCheck(appCtx, network)
-                        }
-                        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                            scheduleNetworkCheck(appCtx, network)
-                        }
-                        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
-                            scheduleNetworkCheck(appCtx, network)
-                        }
-                        override fun onLost(network: Network) {
-                            scanExecutor.schedule({ syncWifiPendingIntentWake(appCtx) }, 1L, TimeUnit.SECONDS)
-                        }
+                    override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                        scheduleNetworkCheck(appCtx, network, bypassDebounce = hasDashSubnetLinkProperties(lp))
+                    }
+                    override fun onLost(network: Network) {
+                        scanExecutor.schedule({
+                            reconcileAfterWifiLoss(appCtx)
+                        }, 1500L, TimeUnit.MILLISECONDS)
                     }
                 }
                 cm(appCtx).registerNetworkCallback(req, cb)
@@ -1194,11 +1611,16 @@ object FastReconnectManager {
                     appCtx,
                     object : BroadcastReceiver() {
                         override fun onReceive(ctx: Context?, intent: Intent?) {
-                            if (!isConnectedToValidatedInternetWifi(appCtx)) {
+                            if (isConnectedToValidatedInternetWifi(appCtx)) {
+                                releaseOutdoorWifiDemand()
+                                disarmBleIgnitionWake(appCtx)
+                            } else {
                                 scheduleNetworkCheck(appCtx, null)
                             }
                             if (!isAnyWifiConnected(appCtx)) {
-                                scanExecutor.schedule({ syncWifiPendingIntentWake(appCtx) }, 1L, TimeUnit.SECONDS)
+                                scanExecutor.schedule({
+                                    reconcileAfterWifiLoss(appCtx)
+                                }, 1500L, TimeUnit.MILLISECONDS)
                             }
                         }
                     },
@@ -1212,37 +1634,46 @@ object FastReconnectManager {
         }
     }
 
-    private fun scheduleNetworkCheck(appCtx: Context, network: Network?) {
+    private fun scheduleNetworkCheck(
+        appCtx: Context,
+        network: Network?,
+        bypassDebounce: Boolean = false,
+    ) {
         val stage = runCatching { DashViewModel.getInstance(appCtx).ui.value.stage }.getOrNull()
         if (stage == ConnStage.STREAMING) return
         val inProgress = stage == ConnStage.WIFI || stage == ConnStage.AUTH
         if (!inProgress) {
-            // The Tripper AP never has validated internet. A validated network (home/office
-            // Wi-Fi) can't be the Dash, and its frequent RSSI/capability callbacks used to trigger
-            // 4 SSID reads (location accesses) each — skip them entirely.
+            // Skip trusted validated internet Wi-Fi (Home/Office) — never skip untrusted networks
+            // even when Android 17 NetworkMonitor marks them VALIDATED after skipping internet check.
             if (network != null) {
                 val caps = runCatching { cm(appCtx).getNetworkCapabilities(network) }.getOrNull()
-                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+                if (isTrustedValidatedInternetCapabilities(caps)) return
             }
-            val key = network?.toString() ?: "any"
-            val now = System.currentTimeMillis()
-            val debounced = synchronized(networkCheckSync) {
-                val last = lastNetworkCheckMs[key] ?: 0L
-                if (now - last < NETWORK_CHECK_DEBOUNCE_MS_UNVALIDATED) true
-                else {
-                    if (lastNetworkCheckMs.size > 32) lastNetworkCheckMs.clear()
-                    lastNetworkCheckMs[key] = now
-                    false
+            if (!bypassDebounce) {
+                val key = network?.toString() ?: "any"
+                val now = System.currentTimeMillis()
+                val debounced = synchronized(networkCheckSync) {
+                    val last = lastNetworkCheckMs[key] ?: 0L
+                    if (now - last < NETWORK_CHECK_DEBOUNCE_MS_UNVALIDATED) true
+                    else {
+                        if (lastNetworkCheckMs.size > 32) lastNetworkCheckMs.clear()
+                        lastNetworkCheckMs[key] = now
+                        false
+                    }
                 }
+                if (debounced) return
             }
-            if (debounced) return
         }
         scanExecutor.execute {
-            checkActiveWifiAndAutoConnect(appCtx, candidateNetwork = network)
+            checkActiveWifiAndAutoConnect(
+                appCtx,
+                candidateNetwork = network,
+                afterValidationDelay = bypassDebounce,
+            )
         }
         // Fast follow-ups once DHCP assigns 192.168.1.x and non-internet status settles
-        // (unredacted SSIDs connect immediately at 0ms above; redacted fallback checks at 500ms+).
-        for (delayMs in longArrayOf(500L, 1200L, 2200L)) {
+        // (covers slower 2.5–5s Tripper DHCP handshakes as well as instant unredacted SSIDs).
+        for (delayMs in longArrayOf(500L, 1500L, 3200L, 5500L)) {
             scanExecutor.schedule({
                 checkActiveWifiAndAutoConnect(appCtx, candidateNetwork = network, afterValidationDelay = true)
             }, delayMs, TimeUnit.MILLISECONDS)
@@ -1270,10 +1701,11 @@ object FastReconnectManager {
 
         val now = System.currentTimeMillis()
         val inProgress = stage == ConnStage.WIFI || stage == ConnStage.AUTH
+        if (!fromForeground && !inProgress && isBgFailureBudgetExhausted(appCtx, now)) return
         if (!inProgress && !shouldAllowAutoConnect(
                 wirelessAutoEnabled = DashPrefs.wirelessAutoConnect(appCtx),
                 nowMs = now,
-                lastManualDisconnectMs = lastManualDisconnectMs,
+                lastManualDisconnectMs = maxOf(lastManualDisconnectMs, DashPrefs.manualDisconnectMs(appCtx)),
                 lastSessionEndMs = lastSessionEndMs,
                 lastAutoTriggerMs = lastAutoTriggerMs,
                 fromForeground = fromForeground,
@@ -1326,11 +1758,11 @@ object FastReconnectManager {
             }
 
             // Redacted SSID fallback ("<unknown ssid>" in background without ACCESS_BACKGROUND_LOCATION):
-            // Wait for `afterValidationDelay` (350ms+) or `fromForeground` so a home 192.168.1.x router
-            // validates internet and is skipped.
+            // Only match UNTRUSTED networks (never trusted residential 192.168.1.1 routers!) on the
+            // Tripper subnet; DashAuth still cryptographically verifies the Tripper peer before streaming.
             if (cfg.ssid.isNotBlank() &&
                 (afterValidationDelay || fromForeground) &&
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
             ) {
                 val lp = runCatching { connMgr.getLinkProperties(net) }.getOrNull()
                 val addrs = lp?.linkAddresses?.mapNotNull { it.address?.hostAddress }.orEmpty()
@@ -1382,15 +1814,19 @@ object FastReconnectManager {
                 object : WifiManager.ScanResultsCallback() {
                     override fun onScanResultsAvailable() {
                         val stage = runCatching { DashViewModel.getInstance(appCtx).ui.value.stage }.getOrNull()
-                        if (stage == ConnStage.STREAMING || stage == ConnStage.AUTH) return
                         val now = System.currentTimeMillis()
-                        val inActiveWindow = stage == ConnStage.WIFI || now <= activeWakeWindowUntilMs
-                        // Android attributes every WifiManager.getScanResults() call as a
-                        // background Location access. When idle (outside a bike BT/BLE/USB wake
-                        // window), do NOT touch scanResults — OS WifiNetworkSuggestion / Saved
-                        // Wi-Fi auto-join handles spontaneous RE_* discovery with zero location ops.
-                        if (!inActiveWindow) return
-                        if (stage != ConnStage.WIFI && now - lastPassiveScanReadMs < PASSIVE_SCAN_READ_MIN_GAP_MS) return
+                        val onValidatedWifi = isConnectedToValidatedInternetWifi(appCtx)
+                        val hasPairedSsid = DashConfig.get(appCtx).ssid.isNotBlank()
+                        if (!shouldReadPassiveScanResults(
+                                wirelessAutoEnabled = DashPrefs.wirelessAutoConnect(appCtx),
+                                stage = stage,
+                                onValidatedInternetWifi = onValidatedWifi,
+                                hasPairedSsid = hasPairedSsid,
+                                nowMs = now,
+                                activeWakeWindowUntilMs = activeWakeWindowUntilMs,
+                                lastReadMs = lastPassiveScanReadMs,
+                            )
+                        ) return
                         lastPassiveScanReadMs = now
                         checkScanAndAutoConnect(appCtx)
                     }
@@ -1463,6 +1899,11 @@ object FastReconnectManager {
             lastAutoTriggerMs = now
             lastTriggeredScanTimestampUs = newestMatchTimestampUs
             acquirePocketWakeLock(appCtx)
+            // Crucial on Android 12–16: demand non-internet Wi-Fi BEFORE handing off so Android's
+            // WifiNetworkSelector actually joins RE_* over active 5G/LTE instead of skipping it!
+            if (!isCurrentlyOnBikeWifi(appCtx)) {
+                acquirePocketWifiDemand(appCtx, POCKET_WIFI_DEMAND_MS)
+            }
             Log.i(TAG, "Fresh bike hotspot '$foundSsid' detected (<20s old) → triggering background auto-connect")
             vm.autoConnectFromBackground()
         } else if (stage == ConnStage.WIFI) {

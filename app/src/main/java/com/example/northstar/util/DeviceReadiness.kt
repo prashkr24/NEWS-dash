@@ -133,18 +133,15 @@ object DeviceReadiness {
             android.os.Build.BRAND.equals("Nothing", ignoreCase = true)
 
     /**
-     * True when all Android 12–16 pocket auto-connect prerequisites are satisfied:
+     * True when all Android 12–16 pure-Wi-Fi pocket auto-connect prerequisites are satisfied:
      *  1. Unrestricted battery (`isIgnoringBatteryOptimizations`) — grants FGS background start
      *     exemption and prevents Nothing OS / OxygenOS / One UI from freezing the app in pocket.
-     *  2. Nearby Bluetooth (`BLUETOOTH_CONNECT` + `BLUETOOTH_SCAN`) — enables `ACL_CONNECTED`
-     *     and hardware-offloaded BLE ignition wakeups to trigger screen-off Wi-Fi scans.
-     *  3. Background location (`ACCESS_BACKGROUND_LOCATION`) — enables unredacted SSID matching,
-     *     `WIFI_NETWORK_SUGGESTION_POST_CONNECTION`, and live screen-off GPS updates.
-     *  4. Background Wi-Fi scanning (`isWifiScanAlwaysAvailable`) — keeps Deep-Doze Wi-Fi scans alive.
+     *  2. Background location (`ACCESS_BACKGROUND_LOCATION`) — enables unredacted SSID matching,
+     *     passive Wi-Fi scan wakeups, and live screen-off GPS updates.
+     *  3. Background Wi-Fi scanning (`isWifiScanAlwaysAvailable`) — keeps Deep-Doze Wi-Fi scans alive.
      */
     fun isPocketAutoConnectReady(ctx: Context): Boolean =
         isIgnoringBatteryOptimizations(ctx) &&
-            hasBluetoothIgnitionPermissions(ctx) &&
             hasBackgroundLocationPermission(ctx) &&
             isWifiScanAlwaysAvailable(ctx)
 }

@@ -42,7 +42,7 @@ class DashWifiManager(
 ) {
     companion object {
         private const val TAG              = "DashWifiManager"
-        private const val CONNECT_TIMEOUT  = 30_000  // ms — Android shows system dialog within this
+        private const val CONNECT_TIMEOUT  = 35_000  // ms — covers 3x10s AOSP WifiNetworkFactory approved scans
         private const val RECONNECT_DELAY  = 4_000L
         // Android returns this sentinel from WifiInfo.getSsid() when it can't read the SSID.
         private const val WifiManagerUnknownSsid = "<unknown ssid>"
@@ -75,8 +75,11 @@ class DashWifiManager(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var passiveBgCallback: ConnectivityManager.NetworkCallback? = null
     // Active (non-specifier) REQUEST keeping Android ConnectivityService from tearing down the
-    // bike's no-internet Wi-Fi as "unwanted" after captive-portal validation fails.
+    // bike's untrusted/no-internet Wi-Fi while the Dash session runs.
     private var holdNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var localOnlyFailureListener: Any? = null
+    @Volatile private var lastLocalOnlyFailureReason: Int = -1
+    private var specifierBootRetryUsed = false
     private var reconnectJob: Job? = null
     // True once we've successfully connected this session. Lets us tell a MID-RIDE drop (keep
     // retrying — the dash AP may have hung and will return after a power-cycle) apart from a failed
@@ -121,6 +124,8 @@ class DashWifiManager(
     ) {
         wantConnected         = true
         everConnected         = false
+        specifierBootRetryUsed = false
+        lastLocalOnlyFailureReason = -1
         pendingSsid           = ssid
         pendingPassword       = password
         pendingPrefix         = prefixMatch
@@ -258,15 +263,13 @@ class DashWifiManager(
             "password=${if (pendingPassword.isBlank()) "none" else "set"})")
         _state.value = WifiState(status = WifiConnStatus.REQUESTING, ssid = pendingSsid)
 
-        val passiveRequest = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
+        val passiveRequest = FastReconnectManager.buildOutdoorWifiDemandRequest()
 
         // 1. Check if the phone is ALREADY connected to the bike's Wi-Fi network (via OS
-        // WifiNetworkSuggestion or Android Saved Wi-Fi). Adopting preferredNetwork or an existing
+        // untrusted WifiNetworkSuggestion). Adopting preferredNetwork or an existing
         // network is instant (0ms) and avoids popping up a redundant system picker dialog.
-        val existingNet = preferredNetwork?.takeIf { isLikelyDashNetwork(it, checkStrict = true) }
+        val handoffNet = preferredNetwork
+        val existingNet = handoffNet?.takeIf { isLikelyDashNetwork(it, checkStrict = true) }
             ?: findExistingDashNetwork()
         preferredNetwork = null
         if (existingNet != null) {
@@ -279,18 +282,17 @@ class DashWifiManager(
         }
 
         // 2. When connecting headlessly from the background (screen off / app closed):
-        //  • Do NOT pass a WifiNetworkSpecifier (Android 10–16 immediately rejects specifier
-        //    requests from background apps with onUnavailable()).
-        //  • DO acquire ensureWifiHoldLease() (specifier-free requestNetwork for TRANSPORT_WIFI
-        //    without NET_CAPABILITY_INTERNET) right away so Android auto-joins RE_* even with LTE up.
-        //  • Poll briskly (250ms for first 10s, then 500ms) so DHCP completion is adopted ASAP.
+        //  • Do NOT pass a WifiNetworkSpecifier (Android 10–17 rejects specifier requests from
+        //    background apps with onUnavailable()).
+        //  • Acquire ensureWifiHoldLease() (specifier-free untrusted requestNetwork) so Android
+        //    holds the untrusted RE_* link once joined while keeping 5G as default internet.
         if (pendingFromBackground) {
-            ensureWifiHoldLease()
+            ensureWifiHoldLease(expectedNetwork = handoffNet)
             val passiveCb = buildCallback()
             passiveBgCallback = passiveCb
             try {
                 cm.registerNetworkCallback(passiveRequest, passiveCb)
-                Log.i(TAG, "Registered background Wi-Fi demand + callback for '$pendingSsid'")
+                Log.i(TAG, "Registered background untrusted Wi-Fi demand + callback for '$pendingSsid'")
                 reconnectJob?.cancel()
                 reconnectJob = scope.launch {
                     repeat(104) { idx ->
@@ -309,9 +311,13 @@ class DashWifiManager(
             }
         }
 
-        // 3. Foreground connection path (when the bike's Wi-Fi isn't already joined):
-        // Also keep a passive callback active so if the OS auto-joins the network as a saved/suggested
-        // network while the specifier request is pending, we still adopt it immediately.
+        // 3. Foreground connection path (explicit Connect / Ride Tile):
+        // Log STA concurrency capability for diagnostics (note: on secondary STA, Android 17 APF
+        // keeps multicast filtering enabled, which can drop Tripper 2002 broadcast ACKs!).
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            val staConc = runCatching { wifi.isStaConcurrencyForLocalOnlyConnectionsSupported }.getOrDefault(false)
+            Log.i(TAG, "Foreground specifier connect (staConcurrencyLocalOnly=$staConc, retryUsed=$specifierBootRetryUsed)")
+        }
         val passiveCb = buildCallback()
         passiveBgCallback = passiveCb
         runCatching { cm.registerNetworkCallback(passiveRequest, passiveCb) }
@@ -327,6 +333,7 @@ class DashWifiManager(
             .setNetworkSpecifier(specBuilder.build())
             .build()
 
+        registerLocalOnlyFailureListener()
         val cb = buildCallback()
         networkCallback = cb
         try {
@@ -341,6 +348,32 @@ class DashWifiManager(
                 )
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerLocalOnlyFailureListener() {
+        unregisterLocalOnlyFailureListener()
+        lastLocalOnlyFailureReason = -1
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val listener = WifiManager.LocalOnlyConnectionFailureListener { _, failureReason ->
+                lastLocalOnlyFailureReason = failureReason
+                Log.w(TAG, "LocalOnlyConnectionFailureListener reason=$failureReason for '$pendingSsid'")
+            }
+            runCatching {
+                wifi.addLocalOnlyConnectionFailureListener(context.mainExecutor, listener)
+                localOnlyFailureListener = listener
+            }
+        }
+    }
+
+    private fun unregisterLocalOnlyFailureListener() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val listener = localOnlyFailureListener as? WifiManager.LocalOnlyConnectionFailureListener
+            if (listener != null) {
+                runCatching { wifi.removeLocalOnlyConnectionFailureListener(listener) }
+            }
+        }
+        localOnlyFailureListener = null
     }
 
     @SuppressLint("MissingPermission")
@@ -365,55 +398,60 @@ class DashWifiManager(
                 knownSsid.startsWith(DashConfig.DEFAULT_PREFIX)
         }
 
-        // 2. If SSID is redacted by Android ("<unknown ssid>" in background without background
-        // location permission), inspect LinkProperties and DhcpInfo for the Tripper Dash subnet
-        // (192.168.1.x or 192.168.43.x) on a Wi-Fi network WITHOUT validated internet.
-        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+        // 2. Never treat trusted validated internet Wi-Fi (Home/Office) as the Dash — but DO NOT
+        // reject UNTRUSTED Wi-Fi just because Android 17 NetworkMonitor marks it VALIDATED!
+        if (FastReconnectManager.isTrustedValidatedInternetCapabilities(caps)) {
             return false
         }
 
-        val lp = cm.getLinkProperties(network)
-        val addresses = lp?.linkAddresses?.mapNotNull { it.address?.hostAddress }.orEmpty()
-        val routes = lp?.routes?.mapNotNull { it.gateway?.hostAddress }.orEmpty()
-        if ((addresses + routes).any { it.startsWith("192.168.1.") || it.startsWith("192.168.43.") }) {
-            return true
-        }
+        // 3. When SSID is redacted ("<unknown ssid>"), require UNTRUSTED capability in addition
+        // to the Tripper subnet (prevents matching a trusted residential 192.168.1.1 router).
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)) {
+            val lp = cm.getLinkProperties(network)
+            val addresses = lp?.linkAddresses?.mapNotNull { it.address?.hostAddress }.orEmpty()
+            val routes = lp?.routes?.mapNotNull { it.gateway?.hostAddress }.orEmpty()
+            if ((addresses + routes).any { it.startsWith("192.168.1.") || it.startsWith("192.168.43.") }) {
+                return true
+            }
 
-        // Check DhcpInfo gateway/ipAddress (requires only ACCESS_WIFI_STATE, never redacted in background)
-        val dhcpMatch = runCatching {
-            @Suppress("DEPRECATION")
-            val dhcp = wifi.dhcpInfo
-            if (dhcp != null && dhcp.ipAddress != 0) {
-                val ipB0 = dhcp.ipAddress and 0xFF
-                val ipB1 = (dhcp.ipAddress shr 8) and 0xFF
-                val ipB2 = (dhcp.ipAddress shr 16) and 0xFF
-                ipB0 == 192 && ipB1 == 168 && (ipB2 == 1 || ipB2 == 43)
-            } else false
-        }.getOrDefault(false)
-        if (dhcpMatch) return true
+            // Check DhcpInfo gateway/ipAddress (requires only ACCESS_WIFI_STATE, never redacted)
+            val dhcpMatch = runCatching {
+                @Suppress("DEPRECATION")
+                val dhcp = wifi.dhcpInfo
+                if (dhcp != null && dhcp.ipAddress != 0) {
+                    val ipB0 = dhcp.ipAddress and 0xFF
+                    val ipB1 = (dhcp.ipAddress shr 8) and 0xFF
+                    val ipB2 = (dhcp.ipAddress shr 16) and 0xFF
+                    ipB0 == 192 && ipB1 == 168 && (ipB2 == 1 || ipB2 == 43)
+                } else false
+            }.getOrDefault(false)
+            if (dhcpMatch) return true
+        }
 
         if (checkStrict) return false
         return findDashSsid(DashConfig.DEFAULT_PREFIX, triggerActiveScan = false) != null
     }
 
     /**
-     * Acquires a specifier-free `NetworkRequest` (`TRANSPORT_WIFI` without `NET_CAPABILITY_INTERNET`)
-     * so Android's `ConnectivityService` sees an active requester for the bike's no-internet Wi-Fi
-     * and does NOT tear down the connection after captive-portal validation fails.
-     * Because there is no `WifiNetworkSpecifier`, this is allowed from background services without
-     * any system dialog and keeps cellular active as the default internet route.
+     * Acquires a specifier-free untrusted `NetworkRequest` (`TRANSPORT_WIFI`, removing
+     * `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_TRUSTED`) so Android's `ConnectivityService`
+     * keeps the untrusted Dash Wi-Fi alive after a PendingIntent handoff without tearing it down,
+     * while keeping cellular 5G active as the default internet route.
      */
-    private fun ensureWifiHoldLease() {
+    private fun ensureWifiHoldLease(expectedNetwork: Network? = null) {
         if (holdNetworkCallback != null) return
-        val holdReq = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
+        val holdReq = FastReconnectManager.buildOutdoorWifiDemandRequest()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(net: Network) {
-                Log.d(TAG, "Active non-internet Wi-Fi hold lease confirmed on $net")
+                Log.d(TAG, "Active untrusted Wi-Fi hold lease confirmed on $net (expected=$expectedNetwork)")
                 if (wantConnected && _state.value.status != WifiConnStatus.CONNECTED) {
-                    handleAvailable(net)
+                    // Verify exact handoff network (or strict Dash match) so a higher-scoring
+                    // unrelated Wi-Fi cannot hijack the hold callback.
+                    if (expectedNetwork == null || net == expectedNetwork || isLikelyDashNetwork(net, checkStrict = true)) {
+                        handleAvailable(net)
+                    } else {
+                        Log.d(TAG, "Hold lease matched unrelated network $net != expected $expectedNetwork — ignoring")
+                    }
                 }
             }
             override fun onLost(net: Network) {
@@ -423,7 +461,7 @@ class DashWifiManager(
         holdNetworkCallback = cb
         runCatching {
             cm.requestNetwork(holdReq, cb)
-            Log.i(TAG, "Acquired active non-internet Wi-Fi hold lease (prevents OS no-internet drop)")
+            Log.i(TAG, "Acquired active untrusted Wi-Fi hold lease")
         }.onFailure { e ->
             holdNetworkCallback = null
             Log.w(TAG, "Could not acquire Wi-Fi hold lease: ${e.message}")
@@ -538,6 +576,19 @@ class DashWifiManager(
             return
         }
         this@DashWifiManager.network = null
+        val isBootNotFound = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            lastLocalOnlyFailureReason == WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_NOT_FOUND
+        if (!pendingFromBackground && !everConnected && wantConnected && !specifierBootRetryUsed && isBootNotFound) {
+            specifierBootRetryUsed = true
+            Log.i(TAG, "Tripper AP not found yet (likely still cold-booting) — retrying specifier once in ${RECONNECT_DELAY}ms")
+            _state.value = WifiState(
+                status = WifiConnStatus.REQUESTING,
+                ssid   = pendingSsid,
+                error  = "Waiting for Tripper Dash Wi‑Fi to boot…",
+            )
+            scheduleReconnect()
+            return
+        }
         if (everConnected && wantConnected) {
             Log.w(TAG, "WiFi unavailable mid-session — dash AP missing, retrying in ${RECONNECT_DELAY}ms")
             _state.value = WifiState(
@@ -548,7 +599,7 @@ class DashWifiManager(
             scheduleReconnect()
             return
         }
-        Log.w(TAG, "WiFi unavailable — SSID not found or user declined")
+        Log.w(TAG, "WiFi unavailable — reason=$lastLocalOnlyFailureReason (not found or user declined)")
         _state.value = WifiState(
             status = WifiConnStatus.ERROR,
             ssid   = pendingSsid,
@@ -594,10 +645,14 @@ class DashWifiManager(
     }
 
     private fun release() {
+        unregisterLocalOnlyFailureListener()
         networkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         networkCallback = null
         passiveBgCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         passiveBgCallback = null
+        if (holdNetworkCallback != null) {
+            FastReconnectManager.notifySelfLeaseReleased()
+        }
         holdNetworkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         holdNetworkCallback = null
         network = null

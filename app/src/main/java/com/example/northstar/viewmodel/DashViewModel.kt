@@ -224,9 +224,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // WiFi layer now retrying through an AP-missing window, this keeps trying long enough that a
         // power-cycle auto-rejoins with no manual step. Still bounded so a truly-gone dash frees power.
         private const val RECONNECT_GIVEUP_MS = 120_000L
-        // Shorter give-up window (42 s) when triggered headlessly from background so a brief pass near
-        // the bike never holds resources for 2 minutes while leaving room for Tripper boot + DHCP + auth.
-        private const val BG_RECONNECT_GIVEUP_MS = 42_000L
+        // Bounded give-up window (65 s) when triggered headlessly from background so a brief pass
+        // near the bike releases resources promptly while covering helmet-first BT + 20–50s Tripper
+        // Linux AP cold boot + DHCP + K1G auth (matches FastReconnectManager's 65s demand lease).
+        private const val BG_RECONNECT_GIVEUP_MS = 65_000L
         // Alert the rider after this long of sustained (non-transient) link loss — long enough to skip
         // a brief blip that auto-recovers, short enough that they're not riding blind for minutes.
         private const val CONN_LOST_ALERT_MS = 12_000L
@@ -257,10 +258,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // Back to 4 fps to MATCH the dash exactly (measured at ~3.7 fps). The
         // 12 fps experiment was smoother but ~3× the 2.4 GHz WiFi load, which stresses the dash AP and
         // its BT coexistence; 4 fps is the proven-stable envelope the dash decoder never overruns.
-        private const val FRAME_MS_WELCOME = 125L  // ~8 fps for the 4.6s welcome animation (under 12 fps ceiling)
         private const val FRAME_MS_ACTIVE = 250L   // 4 fps while moving — matched
         private const val FRAME_MS_IDLE   = 500L   // 2 fps when static — RE low profile
-        private const val WELCOME_DURATION_MS = 4_600L
         // Stay on the fast profile this long after the last visible change, so brief pauses (e.g.
         // between joystick nudges, or a GPS fix gap) don't flap the cadence back and forth.
         private const val MOTION_HOLD_MS  = 1_500L
@@ -312,7 +311,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         if (instance == null) instance = this
-        session.announceHostname = com.example.northstar.data.DashPrefs.handshakeName(app)
         // Reflect the rider's stored dash WiFi config (SSID may be blank until discovered).
         _ui.update { it.copy(ssid = dashConfig.ssid, wifiPassword = dashConfig.password) }
 
@@ -520,21 +518,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Refreshes the K1G handshake device name (`hostnameAnnounce`) and, if currently streaming
-     * with the welcome animation enabled, replays the animated welcome banner on the live Dash.
-     */
-    fun refreshGreetingPrefs(replayIfStreaming: Boolean = true) {
-        val app = getApplication<Application>()
-        session.announceHostname = com.example.northstar.data.DashPrefs.handshakeName(app)
-        if (replayIfStreaming && session.state.value == DashState.STREAMING) {
-            welcomeAnimStartMs = if (com.example.northstar.data.DashPrefs.welcomeAnimEnabled(app)) {
-                System.currentTimeMillis()
-            } else 0L
-            lastSignature = ""
-        }
-    }
-
-    /**
      * Called by [com.example.northstar.dash.FastReconnectManager] when Android delivers a live
      * `RE_*` Wi-Fi [android.net.Network] while WayDash is already in [ConnStage.WIFI] or
      * [ConnStage.AUTH]. Immediately adopts the live [android.net.Network] and, if an auth attempt
@@ -624,18 +607,24 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             .recordParking(loc.latitude, loc.longitude, note)
     }
 
-    fun connect(fromBackground: Boolean = false, preferredNetwork: android.net.Network? = null) {
+    fun connect(
+        fromBackground: Boolean = false,
+        preferredNetwork: android.net.Network? = null,
+        fromRideTrigger: Boolean = false,
+    ) {
+        if (!fromBackground || fromRideTrigger) {
+            com.example.northstar.dash.FastReconnectManager.clearFailureBudgetForExplicitRide(getApplication())
+        }
         userWantsConnection = true
         isBackgroundAttempt = fromBackground
         authAttempts = 0
         everStreamed = false
-        session.announceHostname = com.example.northstar.data.DashPrefs.handshakeName(getApplication())
         _ui.update { it.copy(errorMessage = null, retryAttempt = 0, needsWifiOn = false) }
 
         // The dash link needs the Wi‑Fi radio on (WifiNetworkSpecifier joins it as a separate
         // per-app network — the phone's current Wi‑Fi/cellular is untouched). Android 10+ won't
         // let us enable Wi‑Fi for the user, so if it's off, surface it immediately and let the UI
-        // open the Wi‑Fi panel — far better than a silent 30s timeout.
+        // open the Wi‑Fi panel — far better than a silent 35s timeout.
         if (!wifiManager.isWifiEnabled()) {
             userWantsConnection = false
             _ui.update { it.copy(stage = ConnStage.ERROR, needsWifiOn = true,
@@ -651,10 +640,25 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 " vc=${com.example.northstar.BuildConfig.VERSION_CODE} name=${com.example.northstar.BuildConfig.VERSION_NAME}",
         )
         com.example.northstar.data.RideDiagnostics.log(
-            "connect", "ssid='${dashConfig.ssid}' bg=$fromBackground needsDiscovery=${dashConfig.needsDiscovery} dest=${_ui.value.destinationName}",
+            "connect", "ssid='${dashConfig.ssid}' bg=$fromBackground rideTile=$fromRideTrigger needsDiscovery=${dashConfig.needsDiscovery} dest=${_ui.value.destinationName}",
         )
         loggedFirstFrame = false
-        DashKeepAliveService.start(getApplication(), fromBackground = fromBackground)
+        val fgsStarted = DashKeepAliveService.start(
+            getApplication(),
+            fromBackground = fromBackground,
+            needLocation = !fromBackground,
+        )
+        if (fromBackground && !fgsStarted) {
+            // Android 17 blocked background FGS start (e.g. Wi-Fi Companion not yet authorized).
+            // Stop provisional work cleanly — DashKeepAliveService already posted the tappable
+            // "Tripper Dash Wi-Fi Detected" recovery notification launching RideConnectActivity.
+            userWantsConnection = false
+            isBackgroundAttempt = false
+            com.example.northstar.dash.FastReconnectManager.releasePocketWakeLock()
+            com.example.northstar.data.RideDiagnostics.stop("bg-fgs-denied")
+            refreshStage()
+            return
+        }
         // Battery optimization: when triggered headlessly from background, do NOT start high-frequency
         // GPS or RideRecorder until the Dash auth handshake actually succeeds (DashState.READY).
         if (!fromBackground) {
@@ -706,7 +710,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         userWantsConnection = false
         isBackgroundAttempt = false
         cancelReconnectGiveup()
-        com.example.northstar.dash.FastReconnectManager.notifyManualDisconnect()
+        com.example.northstar.dash.FastReconnectManager.notifyManualDisconnect(getApplication())
         com.example.northstar.dash.FastReconnectManager.notifySessionEnded()
         com.example.northstar.data.RideDiagnostics.log("connect", "user disconnect")
         saveParkedBikeIfStreamed("Auto-pinned on Dash disconnect")
@@ -715,6 +719,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         wifiManager.disconnect()
         releaseBackgroundResources()
         refreshStage()
+        com.example.northstar.dash.WayDashRideTileService.requestSync(getApplication())
         com.example.northstar.data.RideDiagnostics.stop("disconnect")
         // Ride just ended and internet is back (dash WiFi released) — flush the log to Firestore
         // now so it's retrievable even if the app isn't reopened. Test-channel + Firebase-gated.
@@ -723,7 +728,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Release everything that keeps the CPU/GPS/WiFi awake: the foreground service
-     * (PARTIAL_WAKE_LOCK + WifiLock + MulticastLock), GPS updates, and the encoder/stream loop. Called
+     * (PARTIAL_WAKE_LOCK + MulticastLock), GPS updates, and the encoder/stream loop. Called
      * whenever the connection has ended so the app stops draining the battery in the
      * background — on an explicit disconnect, on a terminal connection failure (dash
      * unreachable / handshake exhausted), and when the ViewModel is cleared.
@@ -731,7 +736,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private fun releaseBackgroundResources() {
         teardown()                                   // stream loop + encoder + frame bitmap
         location.stop()                              // stop GPS updates
-        DashKeepAliveService.stop(getApplication())  // release wake + wifi + multicast locks
+        DashKeepAliveService.stop(getApplication())  // release wake + multicast locks
     }
 
     /**
@@ -742,12 +747,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun giveUp(reason: String) {
         val hadStreamed = everStreamed
+        val wasBg = isBackgroundAttempt
         cancelReconnectGiveup()
         userWantsConnection = false
         isBackgroundAttempt = false
         if (hadStreamed) {
             com.example.northstar.dash.FastReconnectManager.notifySessionEnded()
         } else {
+            if (wasBg) {
+                com.example.northstar.dash.FastReconnectManager.recordBgConnectionFailure(getApplication())
+            }
             com.example.northstar.dash.FastReconnectManager.releasePocketWakeLock()
         }
         saveParkedBikeIfStreamed("Auto-pinned when Dash went out of range")
@@ -756,6 +765,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         wifiManager.disconnect()       // stops the indefinite AP reconnect loop
         releaseBackgroundResources()
         refreshStage()
+        com.example.northstar.dash.WayDashRideTileService.requestSync(getApplication())
         com.example.northstar.data.RideDiagnostics.log("error", "gave up: $reason — background released")
         com.example.northstar.data.RideDiagnostics.stop(reason)
     }
@@ -822,19 +832,46 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     // ── Dash WiFi config (Settings) ──────────────────────────────────────────
     fun setSsid(s: String) {
         dashConfig.ssid = s.trim()
+        com.example.northstar.data.DashPrefs.bumpSuggestionRevision(getApplication())
         _ui.update { it.copy(ssid = s.trim()) }
         com.example.northstar.dash.FastReconnectManager.sync(getApplication(), forceReset = true)
     }
     fun setWifiPassword(p: String) {
         dashConfig.password = p
+        com.example.northstar.data.DashPrefs.bumpSuggestionRevision(getApplication())
         _ui.update { it.copy(wifiPassword = p) }
         com.example.northstar.dash.FastReconnectManager.sync(getApplication(), forceReset = true)
     }
     /** Forget the paired dash so the next connect rediscovers any RE_* dash by prefix. */
     fun forgetDash() {
-        dashConfig.forgetDash()
-        _ui.update { it.copy(ssid = "") }
-        com.example.northstar.dash.FastReconnectManager.sync(getApplication(), forceReset = true)
+        resetAllWifiSavedState()
+    }
+
+    /**
+     * Full Wi-Fi reset: disconnects any active session/link, clears all OS `WifiNetworkSuggestion`
+     * registrations, clears the paired SSID and System-Wi-Fi badge, resets password/prefix to
+     * defaults, and clears cooldowns so the rider can immediately do a fresh connection.
+     */
+    fun resetAllWifiSavedState() {
+        userWantsConnection = false
+        isBackgroundAttempt = false
+        everStreamed = false
+        cancelReconnectGiveup()
+        cancelConnLostAlert()
+        stopRecording()
+        session.disconnect()
+        wifiManager.disconnect()
+        releaseBackgroundResources()
+        com.example.northstar.dash.FastReconnectManager.resetAllWifiState(getApplication())
+        _ui.update {
+            it.copy(
+                ssid = "",
+                wifiPassword = com.example.northstar.dash.DashConfig.DEFAULT_PASSWORD,
+                errorMessage = null,
+                retryAttempt = 0,
+            )
+        }
+        refreshStage()
     }
 
     // ── Destination + routing ───────────────────────────────────────────────
@@ -1005,9 +1042,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // Fresh camera so it snaps to the first fix instead of gliding from a stale spot.
         camInit = false; lastTickNs = 0L; lastFixTime = 0L; heldRider = null
         fixWallMs = location.lastFixWallMs
-        welcomeAnimStartMs = if (com.example.northstar.data.DashPrefs.welcomeAnimEnabled(getApplication())) {
-            System.currentTimeMillis()
-        } else 0L
 
         session.startStreaming()
         startMediaForwarding()
@@ -1033,15 +1067,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val changed = tick()
                     val nowMs = System.currentTimeMillis()
-                    val inWelcome = isWelcomeAnimActive(nowMs)
-                    if (changed || inWelcome) lastChangeMs = nowMs
+                    if (changed) lastChangeMs = nowMs
                     // Active while the map changed recently; idle once it's been still for MOTION_HOLD_MS.
-                    val active = inWelcome || (nowMs - lastChangeMs < MOTION_HOLD_MS)
-                    frameMs = when {
-                        inWelcome -> FRAME_MS_WELCOME
-                        active    -> FRAME_MS_ACTIVE
-                        else      -> FRAME_MS_IDLE
-                    }
+                    val active = nowMs - lastChangeMs < MOTION_HOLD_MS
+                    frameMs = if (active) FRAME_MS_ACTIVE else FRAME_MS_IDLE
                     val bmp = frameBitmap
                     val enc = encoder
                     if (bmp != null && enc != null) {
@@ -1397,9 +1426,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 .append(if (tiles.liveTrafficEnabled) "1" else "0")
                 .append(if (tiles.isDarkThemeActive()) "D" else "L")
                 .append("#").append(tiles.tileVersion)
-            if (isWelcomeAnimActive(nowTickMs)) {
-                append("W").append((nowTickMs - welcomeAnimStartMs) / 80L)
-            }
         }
         val now = System.currentTimeMillis()
         // A genuine content change (not the periodic forced refresh) is what marks the map as
@@ -1660,19 +1686,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val ovSub by lazy { android.graphics.Paint().apply {
         color = 0xFF93C5FD.toInt(); isAntiAlias = true; textSize = 10.5f; isFakeBoldText = true
         textAlign = android.graphics.Paint.Align.CENTER } }
-    private val welcomeSweepPaint by lazy { android.graphics.Paint().apply {
-        isAntiAlias = true; style = android.graphics.Paint.Style.FILL
-    } }
-    private val welcomeDotPaint by lazy { android.graphics.Paint().apply {
-        isAntiAlias = true; style = android.graphics.Paint.Style.FILL
-    } }
-
-    @Volatile private var welcomeAnimStartMs = 0L
-
-    private fun isWelcomeAnimActive(nowMs: Long = System.currentTimeMillis()): Boolean =
-        welcomeAnimStartMs > 0L && (nowMs - welcomeAnimStartMs) in 0L..WELCOME_DURATION_MS
-
-    /** Bottom Y of the active top-centre banner (incoming call or welcome card), 0f when idle. */
+    /** Bottom Y of the active top-centre banner (incoming call card), 0f when idle. */
     private fun activeTopOverlayBottom(w: Int): Float {
         val now = System.currentTimeMillis()
         val call = com.example.northstar.media.CallInfoProvider.incomingCall.value
@@ -1682,19 +1696,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             val cardH = 18f + 13f + 4f + nameH
             return 36f + cardH
         }
-        if (isWelcomeAnimActive(now)) {
-            val fmName = ovTitle.fontMetrics
-            val nameH = fmName.descent - fmName.ascent
-            val cardH = 22f + 13f + 4f + nameH
-            return 38f + cardH
-        }
         return 0f
     }
 
     /**
      * Draw top-centre cockpit overlays onto the projected frame:
-     *  1. Live INCOMING-call alert banner (cellular + WhatsApp/VoIP, display-only).
-     *  2. Animated "Welcome Prashant" greeting banner during the first 4.6s after connecting.
+     * Live INCOMING-call alert banner (cellular + WhatsApp/VoIP, display-only).
      */
     private fun drawDashOverlays(canvas: Canvas, w: Int, h: Int) {
         val now = System.currentTimeMillis()
@@ -1740,96 +1747,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             callOverlaySinceMs = 0L
         }
-
-        if (isWelcomeAnimActive(now)) {
-            drawWelcomeOverlay(canvas, w, now - welcomeAnimStartMs)
-        }
-    }
-
-    /**
-     * Renders an animated cockpit greeting card ("Welcome Prashant") over the map for the first
-     * [WELCOME_DURATION_MS] of a ride session:
-     *  • Cubic ease-out slide-down + expand entrance (0..650ms)
-     *  • Pulsing emerald live beacon + animated Royal Gold light-sweep bar across the card base
-     *  • Smooth upward glide + alpha fade-out (3850..4600ms)
-     */
-    private fun drawWelcomeOverlay(canvas: Canvas, w: Int, elapsedMs: Long) {
-        val progress = (elapsedMs.toFloat() / WELCOME_DURATION_MS.toFloat()).coerceIn(0f, 1f)
-        val enterT = (elapsedMs / 650f).coerceIn(0f, 1f)
-        val enterEase = 1f - (1f - enterT) * (1f - enterT) * (1f - enterT)
-        val exitT = ((elapsedMs - (WELCOME_DURATION_MS - 750L)).coerceAtLeast(0L) / 750f).coerceIn(0f, 1f)
-        val exitEase = exitT * exitT
-        val alpha = ((enterEase * (1f - exitEase)) * 255f).toInt().coerceIn(0, 255)
-        if (alpha <= 6) return
-
-        val app = getApplication<Application>()
-        val rawName = com.example.northstar.data.DashPrefs.welcomeName(app)
-        val title = ellipsizeOverlay(com.example.northstar.data.DashPrefs.formatWelcomeTitle(rawName), 22)
-        val eyebrow = "WAYDASH · READY TO RIDE"
-
-        val padH = 20f; val padV = 10f
-        val fmName = ovTitle.fontMetrics
-        val nameH = fmName.descent - fmName.ascent
-        val subH = 13f
-        val top = 16f + 22f * enterEase - 14f * exitEase
-        val rSafe = (w / 2f) - 18f
-        val dyCorner = (38f + 16f) - (w / 2f)
-        val maxHalfW = kotlin.math.sqrt((rSafe * rSafe - dyCorner * dyCorner).coerceAtLeast(0f))
-        val maxCardW = (maxHalfW * 2f).coerceAtLeast(170f)
-        val fullCardW = (maxOf(ovTitle.measureText(title), ovSub.measureText(eyebrow) + 22f) + padH * 2)
-            .coerceAtMost(maxCardW)
-        val widthScale = 0.90f + 0.10f * enterEase
-        val cardW = fullCardW * widthScale
-        val cardH = padV * 2 + subH + 4f + nameH + 4f
-        val cxp = w / 2f
-
-        callRect.set(cxp - cardW / 2f, top, cxp + cardW / 2f, top + cardH)
-        ovBg.color = android.graphics.Color.argb((alpha * 0.94f).toInt(), 11, 14, 22)
-        ovRing.color = android.graphics.Color.argb((alpha * 0.92f).toInt(), 244, 183, 64)
-        ovSub.color = android.graphics.Color.argb(alpha, 244, 183, 64)
-        ovTitle.color = android.graphics.Color.argb(alpha, 255, 255, 255)
-
-        canvas.save()
-        canvas.drawRoundRect(callRect, 18f, 18f, ovBg)
-        canvas.drawRoundRect(callRect, 18f, 18f, ovRing)
-
-        // Pulsing emerald status beacon beside the eyebrow
-        val pulse = (0.5f + 0.5f * kotlin.math.sin(elapsedMs / 180.0)).toFloat()
-        val eyebrowW = ovSub.measureText(eyebrow)
-        val dotX = cxp - eyebrowW / 2f - 8f
-        val dotY = top + padV + subH * 0.42f
-        welcomeDotPaint.color = android.graphics.Color.argb(((0.22f + 0.25f * pulse) * alpha).toInt(), 110, 231, 85)
-        canvas.drawCircle(dotX, dotY, 5.2f + 2.2f * pulse, welcomeDotPaint)
-        welcomeDotPaint.color = android.graphics.Color.argb(alpha, 110, 231, 85)
-        canvas.drawCircle(dotX, dotY, 3.1f, welcomeDotPaint)
-
-        canvas.drawText(eyebrow, cxp + 5f, top + padV - ovSub.fontMetrics.ascent, ovSub)
-        canvas.drawText(title, cxp, top + padV + subH + 4f - fmName.ascent, ovTitle)
-
-        // Animated Royal Gold horizon sweep gliding across the lower track of the card
-        val trackMargin = 16f
-        val trackLeft = callRect.left + trackMargin
-        val trackRight = callRect.right - trackMargin
-        val trackW = (trackRight - trackLeft).coerceAtLeast(24f)
-        val trackBottom = callRect.bottom - 5.5f
-        val trackTop = trackBottom - 2.6f
-        welcomeSweepPaint.color = android.graphics.Color.argb((alpha * 0.22f).toInt(), 244, 183, 64)
-        welcomeTrackRect.set(trackLeft, trackTop, trackRight, trackBottom)
-        canvas.drawRoundRect(welcomeTrackRect, 2f, 2f, welcomeSweepPaint)
-
-        val segW = trackW * 0.38f
-        val sweepCycle = ((progress * 1.65f) % 1f)
-        val segLeft = (trackLeft - segW * 0.3f + (trackW + segW * 0.6f) * sweepCycle).coerceIn(trackLeft, trackRight)
-        val segRight = (segLeft + segW).coerceIn(trackLeft, trackRight)
-        if (segRight > segLeft + 2f) {
-            welcomeSweepPaint.color = android.graphics.Color.argb(alpha, 244, 183, 64)
-            welcomeTrackRect.set(segLeft, trackTop, segRight, trackBottom)
-            canvas.drawRoundRect(welcomeTrackRect, 2f, 2f, welcomeSweepPaint)
-        }
-        canvas.restore()
     }
     private val callRect = android.graphics.RectF()
-    private val welcomeTrackRect = android.graphics.RectF()
     @Volatile private var callOverlaySinceMs = 0L
 
     private fun ellipsizeOverlay(s: String, max: Int) = if (s.length > max) s.take(max - 1) + "…" else s

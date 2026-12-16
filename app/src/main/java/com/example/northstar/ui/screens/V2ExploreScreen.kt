@@ -100,9 +100,6 @@ fun V2ExploreScreen(
     var batteryOk by remember {
         mutableStateOf(com.example.northstar.util.DeviceReadiness.isIgnoringBatteryOptimizations(ctx))
     }
-    var savedSystemSsid by remember {
-        mutableStateOf(DashPrefs.wifiSavedSsid(ctx))
-    }
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -113,7 +110,6 @@ fun V2ExploreScreen(
                 hasBgLocPerm = com.example.northstar.util.DeviceReadiness.hasBackgroundLocationPermission(ctx)
                 hasBtPerm = com.example.northstar.util.DeviceReadiness.hasBluetoothIgnitionPermissions(ctx)
                 batteryOk = com.example.northstar.util.DeviceReadiness.isIgnoringBatteryOptimizations(ctx)
-                savedSystemSsid = DashPrefs.wifiSavedSsid(ctx)
                 com.example.northstar.dash.FastReconnectManager.sync(ctx)
             }
         }
@@ -155,14 +151,6 @@ fun V2ExploreScreen(
     ) {
         hasBtPerm = com.example.northstar.util.DeviceReadiness.hasBluetoothIgnitionPermissions(ctx)
         com.example.northstar.dash.FastReconnectManager.sync(ctx)
-    }
-    val saveWifiLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == android.app.Activity.RESULT_OK && dashUi.ssid.isNotBlank()) {
-            DashPrefs.setWifiSavedSsid(ctx, dashUi.ssid)
-            savedSystemSsid = dashUi.ssid
-        }
     }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -275,8 +263,6 @@ fun V2ExploreScreen(
         }
 
         // ── 1b. One-Tap Pocket (Screen-Off) Auto-Connect Readiness Banner ─────
-        val needsWifiSystemSave = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            dashUi.ssid.isNotBlank() && savedSystemSsid != dashUi.ssid
         val pocketPrompt: Triple<String, String, () -> Unit>? = when {
             !wirelessAuto -> null
             !batteryOk -> Triple(
@@ -289,27 +275,11 @@ fun V2ExploreScreen(
                     runCatching { ctx.startActivity(com.example.northstar.util.DeviceReadiness.appSettingsIntent(ctx)) }
                 }
             }
-            !hasBtPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> Triple(
-                "Enable Bike Ignition Wakeup (Bluetooth)",
-                "Tap to allow Nearby Devices so your bike or helmet Bluetooth wakes Wi-Fi scanning while your phone screen is off.",
-            ) {
-                btPermLauncher.launch(
-                    arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-                )
-            }
             hasLocPerm && !hasBgLocPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> Triple(
                 "Enable Closed-App Pocket Auto-Connect",
                 "Tap to set Location to 'Allow all the time' so WayDash auto-joins ${dashUi.ssid.ifBlank { "RE_*" }} & streams GPS without unlocking your phone.",
             ) {
                 bgLocLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-            }
-            needsWifiSystemSave -> Triple(
-                "Save ${dashUi.ssid} for Instant Pocket Auto-Join",
-                "Add your Tripper Dash hotspot to Android Saved Wi-Fi so hardware screen-off scan joins it automatically.",
-            ) {
-                com.example.northstar.dash.FastReconnectManager.createSystemSaveWifiIntent(ctx)?.let { intent ->
-                    runCatching { saveWifiLauncher.launch(intent) }
-                }
             }
             else -> null
         }

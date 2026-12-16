@@ -48,14 +48,16 @@
 
     <!-- Wireless Android Auto style background auto-connect on boot/Wi-Fi suggestion -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Wi-Fi-only CompanionDeviceManager association (WifiDeviceFilter, zero Bluetooth):
+         grants legitimate Android 17 background foreground-service start eligibility. -->
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+    <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
 
-    <!-- JioTag 2 / Find Hub BLE proximity radar & bike Bluetooth wake trigger -->
+    <!-- Optional JioTag 2 / Find Hub BLE proximity radar (neverForLocation omitted because
+         BLE scanning is used for parked-bike proximity alongside fine/background location). -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_SCAN"
-        android:usesPermissionFlags="neverForLocation"
-        tools:targetApi="s" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <!-- Android 11+ package visibility for 1-tap JioTag 2 / Google Find Hub / JioThings launch -->
@@ -109,10 +111,41 @@
             </intent-filter>
         </activity>
 
+        <!-- Non-exported trampoline for Quick Settings Ride tile & FGS-denial recovery notification -->
+        <activity
+            android:name=".dash.RideConnectActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Quick Settings "WayDash Ride" tile for deterministic 1-tap connect -->
+        <service
+            android:name=".dash.WayDashRideTileService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="WayDash Ride"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Dedicated NON-EXPORTED receiver for mutable Wi-Fi demand & BLE PendingIntents -->
+        <receiver
+            android:name=".dash.DashInternalWakeReceiver"
+            android:exported="false" />
+
         <service
             android:name=".dash.DashKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
+
+        <!-- Zero-battery JobService that runs once when leaving home/office Wi-Fi onto cellular
+             to arm the single-shot OS Wi-Fi PendingIntent in system_server. -->
+        <service
+            android:name=".dash.WifiArmJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- Notification listener: grants MediaSessionManager access (now-playing → dash TLV 05 0d)
              and reads CATEGORY_CALL notifications (caller name → dash TLV 05 22). User must enable it

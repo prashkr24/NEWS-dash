@@ -212,13 +212,6 @@ class DashCallAndFlyoverTest {
     }
 
     @Test
-    fun welcomeTitleFormatting_addsWelcomeWithoutDuplicatingPrefix() {
-        assertEquals("Welcome Prashant", com.example.northstar.data.DashPrefs.formatWelcomeTitle("Prashant"))
-        assertEquals("Welcome Prashant", com.example.northstar.data.DashPrefs.formatWelcomeTitle("Welcome Prashant"))
-        assertEquals("Hey Prashant", com.example.northstar.data.DashPrefs.formatWelcomeTitle("Hey Prashant"))
-    }
-
-    @Test
     fun batteryGuard_nonBikeBluetoothDevicesDoNotWakeAutoConnect() {
         val major = android.bluetooth.BluetoothClass.Device.Major::class.java
         fun m(name: String) = major.getField(name).getInt(null)
@@ -260,8 +253,9 @@ class DashCallAndFlyoverTest {
         assertTrue(scans.last() >= 45L)
         // Android allows at most 4 background startScan() calls per 2-minute window
         assertTrue(scans.size <= 4)
-        // Motion wake uses at most 2 scans so 2 remain if Bluetooth connects moments later
-        assertTrue(motionScans.size <= 2)
+        // Motion wake uses up to 3 scans spanning ~40s for pure RE_* pocket auto-connect
+        assertTrue(motionScans.size <= 3)
+        assertTrue(motionScans.last() >= 38L)
 
         val history = mutableListOf<Long>()
         val t0 = 1_000_000L
@@ -331,6 +325,128 @@ class DashCallAndFlyoverTest {
                 minTriggerGapMs = 10_000L,
             )
         )
+    }
+
+    @Test
+    fun pocketAutoConnect_passiveScanGateAndDashSubnet() {
+        val t0 = 900_000L
+        // Home/office validated Wi-Fi: NEVER reads scanResults while idle (0 location ops)
+        assertFalse(
+            FastReconnectManager.shouldReadPassiveScanResults(
+                wirelessAutoEnabled = true,
+                stage = com.example.northstar.viewmodel.ConnStage.OFFLINE,
+                onValidatedInternetWifi = true,
+                hasPairedSsid = true,
+                nowMs = t0,
+                activeWakeWindowUntilMs = 0L,
+                lastReadMs = 0L,
+            )
+        )
+        // Outdoors / off home Wi-Fi with paired SSID: allowed even without a BT wake window (throttled 20s)
+        assertTrue(
+            FastReconnectManager.shouldReadPassiveScanResults(
+                wirelessAutoEnabled = true,
+                stage = com.example.northstar.viewmodel.ConnStage.OFFLINE,
+                onValidatedInternetWifi = false,
+                hasPairedSsid = true,
+                nowMs = t0,
+                activeWakeWindowUntilMs = 0L,
+                lastReadMs = 0L,
+            )
+        )
+        assertFalse(
+            FastReconnectManager.shouldReadPassiveScanResults(
+                wirelessAutoEnabled = true,
+                stage = com.example.northstar.viewmodel.ConnStage.OFFLINE,
+                onValidatedInternetWifi = false,
+                hasPairedSsid = true,
+                nowMs = t0 + 10_000L,
+                activeWakeWindowUntilMs = 0L,
+                lastReadMs = t0,
+            )
+        )
+        assertTrue(
+            FastReconnectManager.shouldReadPassiveScanResults(
+                wirelessAutoEnabled = true,
+                stage = com.example.northstar.viewmodel.ConnStage.OFFLINE,
+                onValidatedInternetWifi = false,
+                hasPairedSsid = true,
+                nowMs = t0 + 21_000L,
+                activeWakeWindowUntilMs = 0L,
+                lastReadMs = t0,
+            )
+        )
+        // Active wake window allows faster 5s cadence
+        assertTrue(
+            FastReconnectManager.shouldReadPassiveScanResults(
+                wirelessAutoEnabled = true,
+                stage = com.example.northstar.viewmodel.ConnStage.OFFLINE,
+                onValidatedInternetWifi = false,
+                hasPairedSsid = true,
+                nowMs = t0 + 6_000L,
+                activeWakeWindowUntilMs = t0 + 60_000L,
+                lastReadMs = t0,
+            )
+        )
+        // Dash subnet helper catches Tripper DHCP addresses
+        assertTrue(FastReconnectManager.isDashSubnetAddress("192.168.1.42"))
+        assertTrue(FastReconnectManager.isDashSubnetAddress("192.168.43.1"))
+        assertFalse(FastReconnectManager.isDashSubnetAddress("10.0.0.5"))
+    }
+
+    @Test
+    fun android17_fourStateConnectivity_findHubMask_andAnchoredWifiCdmRegex() {
+        // 1. 4-state connectivity model: WIFI_OCCUPIED must prevent re-arming broad demand on unresolved Wi-Fi
+        assertEquals(
+            FastReconnectManager.ConnectivityState.INDOOR_QUIET,
+            FastReconnectManager.classifyConnectivityState(
+                inActiveDashSession = false,
+                anyWifiConnected = true,
+                hasTrustedValidatedInternetWifi = true,
+                onBikeWifi = false,
+            ),
+        )
+        assertEquals(
+            FastReconnectManager.ConnectivityState.WIFI_OCCUPIED,
+            FastReconnectManager.classifyConnectivityState(
+                inActiveDashSession = false,
+                anyWifiConnected = true,
+                hasTrustedValidatedInternetWifi = false,
+                onBikeWifi = false,
+            ),
+        )
+        assertEquals(
+            FastReconnectManager.ConnectivityState.OUTDOOR_ARMED,
+            FastReconnectManager.classifyConnectivityState(
+                inActiveDashSession = false,
+                anyWifiConnected = false,
+                hasTrustedValidatedInternetWifi = false,
+                onBikeWifi = false,
+            ),
+        )
+        assertEquals(
+            FastReconnectManager.ConnectivityState.DASH_SESSION,
+            FastReconnectManager.classifyConnectivityState(
+                inActiveDashSession = false,
+                anyWifiConnected = true,
+                hasTrustedValidatedInternetWifi = false,
+                onBikeWifi = true,
+            ),
+        )
+
+        // 2. Google Find Hub 0xFEAA service-data mask (0x40 normal & 0x41 separated only)
+        assertTrue(FastReconnectManager.isFindHubServiceDataFrame(0x40.toByte()))
+        assertTrue(FastReconnectManager.isFindHubServiceDataFrame(0x41.toByte()))
+        assertFalse(FastReconnectManager.isFindHubServiceDataFrame(0x00.toByte())) // Eddystone UID
+        assertFalse(FastReconnectManager.isFindHubServiceDataFrame(0x10.toByte())) // Eddystone URL
+        assertFalse(FastReconnectManager.isFindHubServiceDataFrame(0x20.toByte())) // Eddystone TLM
+        assertFalse(FastReconnectManager.isFindHubServiceDataFrame(0x30.toByte())) // Eddystone EID
+
+        // 3. Anchored WifiDeviceFilter regex (\A...\z) rejects substring matches under Matcher.find()
+        val pat = com.example.northstar.dash.DashWifiCompanionHelper.exactSsidPattern("RE_8TYT_250107")
+        assertTrue(pat.matcher("RE_8TYT_250107").find())
+        assertFalse(pat.matcher("RE_8TYT_250107_EXT").find())
+        assertFalse(pat.matcher("MY_RE_8TYT_250107").find())
     }
 
     @Test
